@@ -1,21 +1,15 @@
 """PetCare
 
 Run: python PetManagementApp.py   (keep beside database.py; keep data/petcare.db)
-Scheduled reminders with app closed: python PetManagementApp.py --send-reminders
-Automated tests: python -m unittest discover -s tests -v
+Automated tests: python -m unittest -v
 
 Accounts are local to this computer; the SQLite database is not encrypted.
-SMTP credentials must be provided via environment variables, never saved here.
+Reminders are displayed in the app; no network configuration is needed.
 """
 
 import csv
 import hashlib
 import hmac
-import os
-import queue
-import smtplib
-import ssl
-import threading
 import json
 import re
 import secrets
@@ -25,7 +19,6 @@ import tkinter as tk
 import calendar
 from contextlib import closing
 from datetime import date, datetime, timedelta
-from email.message import EmailMessage
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
@@ -38,8 +31,6 @@ import database as db
 ITERATIONS = 420_000
 USERNAME_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{3,32}\Z")
 REPEAT_OPTIONS = ("Never", "Daily", "Weekly", "Monthly", "Every 3 months", "Yearly")
-NOTIFICATION_LEAD_DAYS = (0, 1, 3, 7)
-EMAIL_PATTERN = re.compile(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+\Z")
 
 
 class AccountError(ValueError):
@@ -117,26 +108,17 @@ def init():
             if "recurrence_anchor_day" not in record_columns:
                 conn.execute("ALTER TABLE care_record ADD COLUMN "
                              "recurrence_anchor_day INTEGER")
+            if "species" not in columns:
+                conn.execute("ALTER TABLE cat ADD COLUMN species TEXT NOT NULL DEFAULT 'Cat'")
+            for column in ("dose", "frequency", "duration", "completed_at"):
+                if column not in record_columns:
+                    conn.execute(f"ALTER TABLE care_record ADD COLUMN {column} TEXT")
+            user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(app_user)")}
+            if "recovery_hash" not in user_columns:
+                conn.execute("ALTER TABLE app_user ADD COLUMN recovery_hash TEXT")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recurrence_parent "
                          "ON care_record(recurrence_parent_id) "
                          "WHERE recurrence_parent_id IS NOT NULL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS email_preference (
-                    user_id INTEGER PRIMARY KEY REFERENCES app_user(user_id) ON DELETE CASCADE,
-                    email TEXT NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 0,
-                    lead_days INTEGER NOT NULL DEFAULT 1
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS notification_delivery (
-                    user_id INTEGER NOT NULL REFERENCES app_user(user_id) ON DELETE CASCADE,
-                    record_id INTEGER NOT NULL REFERENCES care_record(record_id) ON DELETE CASCADE,
-                    due_date TEXT NOT NULL,
-                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (record_id, due_date)
-                )
-            """)
 
 
 def legacy_import_available():
@@ -199,7 +181,34 @@ def _verify_password(conn, user_id, password):
         raise AccountError("Account not found.")
     result = _hash_password(password, bytes.fromhex(row["salt"]), row["iterations"])
     if not hmac.compare_digest(result, bytes.fromhex(row["password_hash"])):
-        raise AccountError("Incorrect password; account was not deleted.")
+        raise AccountError("Incorrect password.")
+
+
+def create_recovery_code(user_id, password):
+    """Generate a local, single-use recovery code after verifying the password."""
+    user_id = _user_id(user_id)
+    code = secrets.token_urlsafe(24)
+    with closing(db.get_connection()) as conn, conn:
+        _verify_password(conn, user_id, password)
+        conn.execute("UPDATE app_user SET recovery_hash = ? WHERE user_id = ?",
+                     (hashlib.sha256(code.encode()).hexdigest(), user_id))
+    return code
+
+
+def reset_password(username, code, new_password):
+    username = _username(username)
+    new_password = _password(new_password, registering=True)
+    if not isinstance(code, str) or not code.strip():
+        raise AccountError("Enter your recovery code.")
+    digest = hashlib.sha256(code.strip().encode()).hexdigest()
+    salt = secrets.token_bytes(16)
+    password_hash = _hash_password(new_password, salt, ITERATIONS).hex()
+    with closing(db.get_connection()) as conn, conn:
+        updated = conn.execute("""UPDATE app_user SET password_hash = ?, salt = ?,
+            iterations = ?, recovery_hash = NULL WHERE username = ? AND recovery_hash = ?""",
+            (password_hash, salt.hex(), ITERATIONS, username, digest)).rowcount
+        if not updated:
+            raise AccountError("Incorrect username or recovery code.")
 
 
 def delete_account(user_id, password):
@@ -218,7 +227,7 @@ def list_cats(user_id):
     user_id = _user_id(user_id)
     with closing(db.get_connection()) as conn:
         return conn.execute("""
-            SELECT c.cat_id, c.name, c.breed, c.birthday, c.notes,
+            SELECT c.cat_id, c.name, c.breed, c.birthday, c.notes, c.species,
                    COUNT(r.record_id) AS record_count,
                    COALESCE(SUM(CASE WHEN r.status = 'Open' THEN 1 ELSE 0 END), 0) AS open_count,
                    COALESCE(SUM(CASE WHEN r.status = 'Open' AND r.next_due <= ?
@@ -235,11 +244,11 @@ def get_cat(user_id, cat_id):
     user_id, cat_id = _user_id(user_id), _positive_id(cat_id, "cat ID")
     with closing(db.get_connection()) as conn:
         cat = conn.execute(
-            "SELECT cat_id, name, breed, birthday, notes FROM cat "
+            "SELECT cat_id, name, breed, birthday, notes, species FROM cat "
             "WHERE cat_id = ? AND owner_id = ?", (cat_id, user_id)
         ).fetchone()
     if cat is None:
-        raise OwnershipError("Cat not found in your account.")
+        raise OwnershipError("Pet not found in your account.")
     return cat
 
 
@@ -247,22 +256,32 @@ def _owned_cat(conn, user_id, cat_id):
     found = conn.execute("SELECT 1 FROM cat WHERE cat_id = ? AND owner_id = ?",
                          (cat_id, user_id)).fetchone()
     if found is None:
-        raise OwnershipError("Cat not found in your account.")
+        raise OwnershipError("Pet not found in your account.")
 
 
-def add_cat(user_id, name, breed=None, birthday=None, notes=None):
+def _cat_species(species):
+    """This release creates cat profiles only."""
+    if not isinstance(species, str) or species.strip().casefold() != "cat":
+        raise AccountError("PetCare currently supports cats only.")
+    return "Cat"
+
+
+def add_cat(user_id, name, breed=None, birthday=None, notes=None, species="Cat"):
     user_id = _user_id(user_id)
-    fields = db._cat_fields(name, breed, birthday, notes)
+    fields = (*db._cat_fields(name, breed, birthday, notes),
+              _cat_species(species))
     with closing(db.get_connection()) as conn:
         with conn:
             return conn.execute(
-                "INSERT INTO cat (name, breed, birthday, notes, owner_id) "
-                "VALUES (?, ?, ?, ?, ?)", (*fields, user_id)
+                "INSERT INTO cat (name, breed, birthday, notes, species, owner_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (*fields, user_id)
             ).lastrowid
 
 
-def update_cat(user_id, cat_id, name, breed=None, birthday=None, notes=None):
+def update_cat(user_id, cat_id, name, breed=None, birthday=None, notes=None, species="Cat"):
     user_id, cat_id = _user_id(user_id), _positive_id(cat_id, "cat ID")
+    _cat_species(species)
+    # Keep the stored species on older profiles; never silently relabel data.
     fields = db._cat_fields(name, breed, birthday, notes)
     with closing(db.get_connection()) as conn:
         with conn:
@@ -271,7 +290,7 @@ def update_cat(user_id, cat_id, name, breed=None, birthday=None, notes=None):
                 "WHERE cat_id = ? AND owner_id = ?", (*fields, cat_id, user_id)
             ).rowcount
             if not updated:
-                raise OwnershipError("Cat not found in your account.")
+                raise OwnershipError("Pet not found in your account.")
     return cat_id
 
 
@@ -279,12 +298,14 @@ def delete_cat(user_id, cat_id):
     user_id, cat_id = _user_id(user_id), _positive_id(cat_id, "cat ID")
     with closing(db.get_connection()) as conn:
         with conn:
+            _owned_cat(conn, user_id, cat_id)
+            conn.execute("DELETE FROM care_record WHERE cat_id = ?", (cat_id,))
             deleted = conn.execute(
                 "DELETE FROM cat WHERE cat_id = ? AND owner_id = ?",
                 (cat_id, user_id),
             ).rowcount
             if not deleted:
-                raise OwnershipError("Cat not found in your account.")
+                raise OwnershipError("Pet not found in your account.")
 
 
 def list_records(user_id, cat_id=None):
@@ -299,7 +320,7 @@ def list_records(user_id, cat_id=None):
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name,
                    r.category, r.task, r.record_date, r.next_due,
-                   r.notes, r.status, r.repeat_interval
+                   r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
             FROM care_record r
             JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ?
@@ -312,7 +333,7 @@ def get_record(user_id, record_id):
     with closing(db.get_connection()) as conn:
         row = conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE r.record_id = ? AND c.owner_id = ?
         """, (record_id, user_id)).fetchone()
@@ -350,10 +371,18 @@ def next_recurrence(due_date, repeat_interval, anchor_day=None):
     return _add_months(current, months, anchor_day).isoformat()
 
 
+def _medication_fields(category, dose, frequency, duration):
+    if category != "Medication":
+        return (None, None, None)
+    return tuple(db._required_text(value if value is not None else "", title, 120) for value, title in
+                 ((dose, "Dose"), (frequency, "Frequency"), (duration, "Duration")))
+
+
 def add_record(user_id, cat_id, category, task, record_date, next_due=None,
-               notes=None, repeat_interval="Never"):
+               notes=None, repeat_interval="Never", *, dose=None, frequency=None, duration=None):
     user_id = _user_id(user_id)
     fields = db._record_fields(cat_id, category, task, record_date, next_due, notes)
+    medication = _medication_fields(fields[1], dose, frequency, duration)
     repeat_interval = _repeat_interval(repeat_interval, fields[4])
     anchor_day = int(fields[4][-2:]) if repeat_interval != "Never" else None
     with closing(db.get_connection()) as conn:
@@ -361,16 +390,18 @@ def add_record(user_id, cat_id, category, task, record_date, next_due=None,
             _owned_cat(conn, user_id, fields[0])
             return conn.execute(
                 "INSERT INTO care_record (cat_id, category, task, record_date, next_due, "
-                "notes, repeat_interval, recurrence_anchor_day) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (*fields, repeat_interval, anchor_day)
+                "notes, repeat_interval, recurrence_anchor_day, dose, frequency, duration) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*fields, repeat_interval, anchor_day, *medication)
             ).lastrowid
 
 
 def update_record(user_id, record_id, cat_id, category, task,
-                  record_date, next_due=None, notes=None, repeat_interval="Never"):
+                  record_date, next_due=None, notes=None, repeat_interval="Never", *,
+                  dose=None, frequency=None, duration=None):
     user_id, record_id = _user_id(user_id), _positive_id(record_id, "record ID")
     fields = db._record_fields(cat_id, category, task, record_date, next_due, notes)
+    medication = _medication_fields(fields[1], dose, frequency, duration)
     repeat_interval = _repeat_interval(repeat_interval, fields[4])
     with closing(db.get_connection()) as conn:
         with conn:
@@ -391,10 +422,10 @@ def update_record(user_id, record_id, cat_id, category, task,
             updated = conn.execute("""
                 UPDATE care_record SET cat_id = ?, category = ?, task = ?,
                     record_date = ?, next_due = ?, notes = ?, repeat_interval = ?,
-                    recurrence_anchor_day = ?
+                    recurrence_anchor_day = ?, dose = ?, frequency = ?, duration = ?
                 WHERE record_id = ? AND cat_id IN
                       (SELECT cat_id FROM cat WHERE owner_id = ?)
-            """, (*fields, repeat_interval, anchor_day, record_id, user_id)).rowcount
+            """, (*fields, repeat_interval, anchor_day, *medication, record_id, user_id)).rowcount
             if not updated:
                 raise OwnershipError("Care record not found in your account.")
     return record_id
@@ -417,7 +448,7 @@ def toggle_record_status(user_id, record_id):
             if record is None:
                 raise OwnershipError("Care record not found in your account.")
             if record["status"] == "Open":
-                conn.execute("UPDATE care_record SET status = 'Completed' "
+                conn.execute("UPDATE care_record SET status = 'Completed', completed_at = CURRENT_TIMESTAMP "
                              "WHERE record_id = ?", (record_id,))
                 if record["repeat_interval"] != "Never":
                     if not record["next_due"]:
@@ -429,12 +460,13 @@ def toggle_record_status(user_id, record_id):
                     conn.execute("""
                         INSERT INTO care_record
                             (cat_id, category, task, record_date, next_due, notes,
-                             repeat_interval, recurrence_parent_id, recurrence_anchor_day)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             repeat_interval, recurrence_parent_id, recurrence_anchor_day, dose, frequency, duration)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (record["cat_id"], record["category"], record["task"],
                           next_due, next_due, record["notes"],
                           record["repeat_interval"], record_id,
-                          record["recurrence_anchor_day"]))
+                          record["recurrence_anchor_day"], record["dose"],
+                          record["frequency"], record["duration"]))
             else:
                 child = conn.execute("SELECT * FROM care_record "
                                      "WHERE recurrence_parent_id = ?",
@@ -443,6 +475,8 @@ def toggle_record_status(user_id, record_id):
                     grandchild = conn.execute("SELECT 1 FROM care_record "
                                               "WHERE recurrence_parent_id = ?",
                                               (child["record_id"],)).fetchone()
+                    if record["repeat_interval"] == "Never" or not record["next_due"]:
+                        raise AccountError("This task has a scheduled successor; edit that task instead.")
                     expected_due = next_recurrence(record["next_due"],
                                                    record["repeat_interval"],
                                                    record["recurrence_anchor_day"])
@@ -453,6 +487,7 @@ def toggle_record_status(user_id, record_id):
                                  and child["record_date"] == expected_due
                                  and child["next_due"] == expected_due
                                  and child["notes"] == record["notes"]
+                                 and all(child[k] == record[k] for k in ("dose", "frequency", "duration"))
                                  and child["repeat_interval"] == record["repeat_interval"]
                                  and child["recurrence_anchor_day"] == record["recurrence_anchor_day"])
                     if not unchanged:
@@ -461,7 +496,7 @@ def toggle_record_status(user_id, record_id):
                             "Edit that occurrence instead of reopening this one.")
                     conn.execute("DELETE FROM care_record WHERE record_id = ?",
                                  (child["record_id"],))
-                conn.execute("UPDATE care_record SET status = 'Open' "
+                conn.execute("UPDATE care_record SET status = 'Open', completed_at = NULL "
                              "WHERE record_id = ?", (record_id,))
 
 
@@ -500,7 +535,7 @@ def due_records(user_id):
     with closing(db.get_connection()) as conn:
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ? AND r.status = 'Open' AND r.next_due <= ?
             ORDER BY r.next_due, r.record_id
@@ -512,7 +547,7 @@ def records_on_date(user_id, day):
     with closing(db.get_connection()) as conn:
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ?
               AND COALESCE(NULLIF(r.next_due, ''), r.record_date) = ?
@@ -538,166 +573,13 @@ def task_counts(user_id, year, month):
 
 
 
-def _validated_email(value):
-    if not isinstance(value, str):
-        raise AccountError("Enter a valid email address.")
-    email = value.strip()
-    if len(email) > 254 or not EMAIL_PATTERN.fullmatch(email):
-        raise AccountError("Enter a valid email address (e.g., you@example.com).")
-    return email
+def list_medications(user_id):
+    return [r for r in list_records(user_id) if r["category"] == "Medication"]
 
 
-def get_email_preferences(user_id):
-    user_id = _user_id(user_id)
-    with closing(db.get_connection()) as conn:
-        row = conn.execute("SELECT email, enabled, lead_days FROM email_preference "
-                           "WHERE user_id = ?", (user_id,)).fetchone()
-    if row is None:
-        return {"email": "", "enabled": False, "lead_days": 1}
-    return {"email": row["email"], "enabled": bool(row["enabled"]),
-            "lead_days": row["lead_days"]}
-
-
-def set_email_preferences(user_id, email, enabled=False, lead_days=1):
-    user_id = _user_id(user_id)
-    if type(enabled) is not bool:
-        raise AccountError("Invalid notification setting.")
-    if type(lead_days) is not int or lead_days not in NOTIFICATION_LEAD_DAYS:
-        raise AccountError("Choose 0, 1, 3 or 7 days of advance notice.")
-    if not isinstance(email, str):
-        raise AccountError("Enter a valid email address.")
-    email = _validated_email(email) if email.strip() else ""
-    if enabled and not email:
-        raise AccountError("Enter an email address before enabling reminders.")
-    with closing(db.get_connection()) as conn:
-        with conn:
-            found = conn.execute("SELECT 1 FROM app_user WHERE user_id = ?",
-                                 (user_id,)).fetchone()
-            if found is None:
-                raise OwnershipError("Account not found.")
-            conn.execute("""
-                INSERT INTO email_preference (user_id, email, enabled, lead_days)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    email = excluded.email,
-                    enabled = excluded.enabled,
-                    lead_days = excluded.lead_days
-            """, (user_id, email, int(enabled), lead_days))
-    return get_email_preferences(user_id)
-
-
-def smtp_configured():
-    """SMTP credentials are never written to source, database or exports."""
-    return all(os.environ.get(var) for var in
-               ("PETCARE_SMTP_HOST", "PETCARE_SMTP_USERNAME",
-                "PETCARE_SMTP_PASSWORD", "PETCARE_SMTP_FROM"))
-
-
-def send_email(recipient, subject, body):
-    """Send using SMTP STARTTLS (usually 587) or SMTP_SSL (usually 465)."""
-    _validated_email(recipient)
-    if not smtp_configured():
-        raise AccountError("SMTP is not configured. See README for environment variables.")
-    try:
-        port = int(os.environ.get("PETCARE_SMTP_PORT", "587"))
-    except ValueError as exc:
-        raise AccountError("PETCARE_SMTP_PORT must be a number.") from exc
-    if not 1 <= port <= 65535:
-        raise AccountError("PETCARE_SMTP_PORT must be between 1 and 65535.")
-    msg = EmailMessage()
-    msg["To"] = recipient
-    msg["From"] = _validated_email(os.environ["PETCARE_SMTP_FROM"])
-    msg["Subject"] = subject
-    msg.set_content(body)
-    if port == 465:
-        with smtplib.SMTP_SSL(os.environ["PETCARE_SMTP_HOST"], port,
-                              timeout=12, context=ssl.create_default_context()) as smtp:
-            smtp.login(os.environ["PETCARE_SMTP_USERNAME"],
-                       os.environ["PETCARE_SMTP_PASSWORD"])
-            smtp.send_message(msg)
-    else:
-        with smtplib.SMTP(os.environ["PETCARE_SMTP_HOST"], port,
-                          timeout=12) as smtp:
-            smtp.ehlo()
-            smtp.starttls(context=ssl.create_default_context())
-            smtp.ehlo()
-            smtp.login(os.environ["PETCARE_SMTP_USERNAME"],
-                       os.environ["PETCARE_SMTP_PASSWORD"])
-            smtp.send_message(msg)
-
-
-def send_test_email(user_id):
-    prefs = get_email_preferences(user_id)
-    if not prefs["email"]:
-        raise AccountError("Save your email address before sending a test.")
-    send_email(prefs["email"], "Cat Care: test reminder",
-               "Email notifications are correctly configured for Cat Care!\n")
-
-
-def send_due_notifications(today=None, smtp_sender=None):
-    """Notify once per task/due-date, with an account-scoped digest.
-
-    Calls may be made on an OS schedule or while the desktop app runs.
-    Database transaction spans SMTP send to prevent concurrent double-sends;
-    a failure rolls back the delivery record so a future run can retry.
-    Returns counts and errors. `smtp_sender` lets tests avoid real SMTP.
-    """
-    if today is None:
-        today = date.today()
-    if isinstance(today, str):
-        today = date.fromisoformat(today)
-    if not isinstance(today, date):
-        raise ValueError("today must be a date or YYYY-MM-DD string")
-    smtp_sender = smtp_sender or send_email
-    result = {"users_sent": 0, "tasks_notified": 0, "errors": []}
-    with closing(db.get_connection()) as conn:
-        accounts = conn.execute("SELECT user_id FROM email_preference "
-                                "WHERE enabled = 1 ORDER BY user_id").fetchall()
-    for account in accounts:
-        user_id = account["user_id"]
-        try:
-            with closing(db.get_connection()) as conn:
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    prefs = conn.execute("SELECT email, lead_days, enabled "
-                                         "FROM email_preference WHERE user_id = ?",
-                                         (user_id,)).fetchone()
-                    if prefs is None or not prefs["enabled"]:
-                        continue
-                    until = (today + timedelta(days=prefs["lead_days"])).isoformat()
-                    pending = conn.execute("""
-                        SELECT r.record_id, r.task, r.next_due, c.name AS cat_name
-                        FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
-                        WHERE c.owner_id = ? AND r.status = 'Open'
-                          AND r.next_due IS NOT NULL AND r.next_due <= ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM notification_delivery n
-                              WHERE n.record_id = r.record_id
-                                AND n.due_date = r.next_due
-                          )
-                        ORDER BY r.next_due, c.name COLLATE NOCASE, r.record_id
-                    """, (user_id, until)).fetchall()
-                    if not pending:
-                        continue
-                    lines = ["Here are your upcoming or overdue Cat Care tasks:", ""]
-                    for item in pending:
-                        lines.append(f"- {item['cat_name']}: {item['task']} "
-                                     f"(due {item['next_due']})")
-                    lines.extend(["", "Open Cat Care to mark tasks as completed.",
-                                  "You can disable emails in Notifications > Email settings."])
-                    smtp_sender(prefs["email"],
-                                f"Cat Care reminder: {len(pending)} task(s)",
-                                "\n".join(lines) + "\n")
-                    conn.executemany("""
-                        INSERT INTO notification_delivery (user_id, record_id, due_date)
-                        VALUES (?, ?, ?)
-                    """, [(user_id, item["record_id"], item["next_due"])
-                          for item in pending])
-                    result["users_sent"] += 1
-                    result["tasks_notified"] += len(pending)
-        except Exception as exc:
-            result["errors"].append(f"Account {user_id}: {exc}")
-    return result
+def vaccination_due_key(record):
+    """Chronological due dates, with undated vaccinations at the end."""
+    return (record["next_due"] or "9999-99-99", record["record_id"])
 
 
 def _check_export_destination(destination):
@@ -710,7 +592,7 @@ def _check_export_destination(destination):
 def export_records_csv(user_id, destination):
     destination = _check_export_destination(destination)
     fields = ("cat_name", "category", "task", "record_date", "next_due",
-              "notes", "status", "repeat_interval")
+              "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at")
     rows = list_records(user_id)
     with open(destination, "w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -726,10 +608,10 @@ def export_account_json(user_id, destination):
     payload = {
         "format": "petcare-personal-export-v1",
         "exported_on": date.today().isoformat(),
-        "cats": [{"name": c["name"], "breed": c["breed"],
+        "cats": [{"name": c["name"], "species": c["species"], "breed": c["breed"],
                   "birthday": c["birthday"], "notes": c["notes"],
                   "records": [{key: r[key] for key in
-                               ("category", "task", "record_date", "next_due", "notes", "status", "repeat_interval")}
+                               ("category", "task", "record_date", "next_due", "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at")}
                               for r in list_records(user_id, c["cat_id"])]}
                  for c in cats],
     }
@@ -746,6 +628,8 @@ store = SimpleNamespace(
     register=register,
     login=login,
     delete_account=delete_account,
+    create_recovery_code=create_recovery_code,
+    reset_password=reset_password,
     list_cats=list_cats,
     get_cat=get_cat,
     add_cat=add_cat,
@@ -762,10 +646,7 @@ store = SimpleNamespace(
     records_on_date=records_on_date,
     task_counts=task_counts,
     next_recurrence=next_recurrence,
-    get_email_preferences=get_email_preferences,
-    set_email_preferences=set_email_preferences,
-    send_test_email=send_test_email,
-    send_due_notifications=send_due_notifications,
+    list_medications=list_medications,
     export_records_csv=export_records_csv,
     export_account_json=export_account_json,
 )
@@ -782,7 +663,7 @@ MUTED = "#64748b"
 BORDER = "#dbe2ed"
 RED = "#ba4055"
 GREEN = "#1d806c"
-ERRORS = (store.AccountError, db.ValidationError, db.NotFoundError, sqlite3.Error)
+ERRORS = (store.AccountError, db.ValidationError, sqlite3.Error)
 
 TASK_IDEAS = {
     "Feeding": ("Morning feeding", "Evening feeding", "Refill water", "Food portion check"),
@@ -790,7 +671,7 @@ TASK_IDEAS = {
     "Vaccination": ("Schedule vaccination", "Vaccination appointment"),
     "Vet Visit": ("Schedule vet appointment", "Annual wellness exam"),
     "Grooming": ("Brush coat", "Trim nails", "Bath"),
-    "Weight": ("Weigh cat", "Record weight"),
+    "Weight": ("Weigh pet", "Record weight"),
     "Other": ("Clean litter box", "Playtime", "Other care task"),
 }
 
@@ -1066,7 +947,7 @@ class PetCareApp:
     def __init__(self):
         store.init()  # Adds account tables/ownership without removing original petcare.db data.
         self.root = tk.Tk()
-        self.root.title("Cat Care | Health Tracker")
+        self.root.title("PetCare | Cat Health Tracker")
         self.root.geometry("1100x760")
         self.root.minsize(820, 580)
         self.root.configure(bg=BG)
@@ -1079,11 +960,6 @@ class PetCareApp:
         self.daily_window = None  # Separate, reopenable daily-task window
         self.calendar_window = None  # Independent, reopenable calendar popup
         self.day_windows = {}
-        self._notification_lock = threading.Lock()
-        # The periodic scan uses a daemon thread: never block the Tk event loop
-        # on a network request, and never interact with Tk from this thread.
-        self.root.after(10_000, self._email_check_tick)
-
         style = ttk.Style(self.root)
         # The native Aqua theme is the most reliable choice on macOS.
         # Other platforms keep the cross-platform Clam theme.
@@ -1102,7 +978,7 @@ class PetCareApp:
         style.configure("Treeview.Heading", font=("Arial", 10, "bold"),
                         background=PALE_BLUE, foreground=TEXT, padding=6)
         style.configure("TCombobox", padding=5)
-        print("Cat Care version: 3.0 (recurring tasks + email reminders)", flush=True)
+        print("PetCare version: 4.0 (local reminders)", flush=True)
         print("Running Python:", sys.version.split()[0], sys.executable, flush=True)
         print("Running Tcl/Tk:", self.root.tk.call("info", "patchlevel"), flush=True)
         self.show_auth()
@@ -1145,7 +1021,7 @@ class PetCareApp:
         card.grid(row=0, column=0, padx=20, pady=20)
         card.columnconfigure(0, weight=1)
 
-        ttk.Label(card, text="CAT CARE | HEALTH TRACKER",
+        ttk.Label(card, text="PETCARE | CAT HEALTH TRACKER",
                   font=("Arial", 20, "bold")).grid(
                       row=0, column=0, sticky="w", pady=(0, 9))
         ttk.Label(card, text="Your cats, routines and reminders in one place.",
@@ -1187,8 +1063,8 @@ class PetCareApp:
                     take_old = False
                     if older:
                         take_old = messagebox.askyesno(
-                            "Keep existing cats?",
-                            f"Found {older} cat profile(s) from before accounts existed.\n\n"
+                            "Keep existing pets?",
+                            f"Found {older} pet profile(s) from before accounts existed.\n\n"
                             "Import them into this first account?",
                             parent=self.root,
                         )
@@ -1201,10 +1077,10 @@ class PetCareApp:
                 return
             self.user = authenticated
             self.show_home()
-            # Preserve the due-task reminder on sign-in and automatically open
-            # the independent calendar afterwards, keeping the calendar on top.
+            if mode.get():
+                self.show_recovery_code(password)
+            # Show the local checklist on sign-in if tasks need attention.
             self.root.after_idle(self.open_daily_if_needed)
-            self.root.after_idle(self.open_calendar)
 
         primary = ttk.Button(card, text="Log in", command=submit)
         primary.grid(row=11, column=0, sticky="ew", pady=(6, 12), ipady=6)
@@ -1236,27 +1112,52 @@ class PetCareApp:
                 confirm_box.delete(0, tk.END)
             error_text.set("")
 
+        ttk.Button(card, text="Forgot password?", command=self.forgot_password).grid(
+            row=13, column=0, sticky="ew", pady=(8, 0))
         update_mode()
         username_box.bind("<Return>", lambda event: submit())
         password_box.bind("<Return>", lambda event: submit())
         confirm_box.bind("<Return>", lambda event: submit())
         username_box.focus_set()
 
-    def _email_check_tick(self):
-        """Check reminders every 30 minutes while the desktop app is open."""
-        if self._notification_lock.acquire(blocking=False):
-            def scan():
-                try:
-                    result = store.send_due_notifications()
-                    for error in result["errors"]:
-                        print("Email notification error:", error, file=sys.stderr)
-                finally:
-                    self._notification_lock.release()
-            threading.Thread(target=scan, daemon=True).start()
-        self.root.after(30 * 60 * 1000, self._email_check_tick)
+    def show_recovery_code(self, password=None):
+        if password is None:
+            password = simpledialog.askstring("Recovery code", "Enter your current password:",
+                                              show="*", parent=self.root)
+        if password is None:
+            return
+        try:
+            code = store.create_recovery_code(self.uid, password)
+        except ERRORS as exc:
+            messagebox.showerror("Recovery code", str(exc), parent=self.root)
+            return
+        simpledialog.askstring("Save your recovery code",
+            "Copy this one-time code somewhere safe. It replaces any earlier code.\n"
+            "You will need it if you forget your password.", initialvalue=code, parent=self.root)
 
-    def open_email_settings(self):
-        EmailSettingsDialog(self)
+    def forgot_password(self):
+        username = simpledialog.askstring("Reset password", "Username:", parent=self.root)
+        if username is None:
+            return
+        code = simpledialog.askstring("Reset password", "Saved recovery code:", parent=self.root)
+        if code is None:
+            return
+        password = simpledialog.askstring("Reset password", "New password (8+ characters):",
+                                          show="*", parent=self.root)
+        if password is None:
+            return
+        confirm = simpledialog.askstring("Reset password", "Confirm new password:",
+                                         show="*", parent=self.root)
+        if confirm is None:
+            return
+        try:
+            if password != confirm:
+                raise AccountError("Passwords do not match.")
+            store.reset_password(username, code, password)
+        except ERRORS as exc:
+            messagebox.showerror("Reset password", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("Password changed", "Log in with your new password, then generate a new recovery code from the Account menu.", parent=self.root)
 
     def install_menu(self):
         menu = tk.Menu(self.root)
@@ -1273,10 +1174,10 @@ class PetCareApp:
         data_menu.add_command(label="Export my account data (JSON)...",
                               command=self.export_json)
         menu.add_cascade(label="Data", menu=data_menu)
-        notification_menu = tk.Menu(menu, tearoff=False)
-        notification_menu.add_command(label="Email settings...",
-                                      command=self.open_email_settings)
-        menu.add_cascade(label="Notifications", menu=notification_menu)
+        account_menu = tk.Menu(menu, tearoff=False)
+        account_menu.add_command(label="Generate recovery code...", command=self.show_recovery_code)
+        account_menu.add_command(label="Log out", command=self.logout)
+        menu.add_cascade(label="Account", menu=account_menu)
         self.root.config(menu=menu)
 
     def show_dashboard_tab(self):
@@ -1295,7 +1196,7 @@ class PetCareApp:
         header.pack(fill="x")
         header_inner = tk.Frame(header, bg=BLUE)
         header_inner.pack(fill="x", padx=24, pady=15)
-        label(header_inner, "CAT CARE  /  HEALTH TRACKER", size=17,
+        label(header_inner, "PETCARE  /  CAT HEALTH TRACKER", size=17,
               bold=True, fg=WHITE, bg=BLUE).pack(side="left")
         button(header_inner, "Log out", self.logout,
                color=WHITE, text_color=RED).pack(side="right", padx=(8, 0))
@@ -1303,8 +1204,6 @@ class PetCareApp:
                color="#f5e2e7", text_color=RED).pack(side="right", padx=(8, 0))
         button(header_inner, "Open calendar", self.open_calendar,
                color=PALE_BLUE, text_color=BLUE).pack(side="right", padx=(8, 0))
-        button(header_inner, "Email settings", self.open_email_settings,
-               color=WHITE, text_color=BLUE_DARK).pack(side="right", padx=(8, 0))
         label(base, f"Signed in as {self.user['username']}",
               bg=BG, fg=MUTED).pack(anchor="w", padx=26, pady=(10, 4))
 
@@ -1316,6 +1215,26 @@ class PetCareApp:
         self.profiles_tab = tk.Frame(self.notebook.content, bg=BG)
         self.notebook.add(self.dashboard_tab, text="Dashboard / Tasks")
         self.notebook.add(self.profiles_tab, text="Cat Profiles / Search")
+        self.medications_tab = medications = tk.Frame(self.notebook.content, bg=BG)
+        self.notebook.add(medications, text="Medications")
+        bar = tk.Frame(medications, bg=BG)
+        bar.pack(fill="x", pady=12)
+        label(bar, "All medications", bold=True, size=18, bg=BG).pack(side="left")
+        button(bar, "+ Add Medication", lambda: self.quick_task(category="Medication"),
+               color=GREEN).pack(side="right")
+        label(medications, "All cats • open and completed medications • select a row to manage it",
+              bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 8))
+        frame, self.med_tree = make_tree(medications,
+            (("pet", "Cat"), ("name", "Medication"), ("dose", "Dose"),
+             ("frequency", "Frequency"), ("duration", "Duration"), ("due", "Next due"),
+             ("status", "Status"), ("completed", "Completed (UTC)")),
+            (100, 150, 100, 110, 110, 100, 100, 145))
+        frame.pack(fill="both", expand=True)
+        actions = tk.Frame(medications, bg=BG)
+        actions.pack(fill="x", pady=10)
+        for caption, action in (("Edit", "edit"), ("Complete / reopen", "toggle"), ("Delete", "delete")):
+            button(actions, caption, lambda a=action: self.manage_medication(a)).pack(side="left", padx=(0, 8))
+        self.med_tree.bind("<Double-1>", lambda event: self.manage_medication("edit"))
 
         # Dashboard: summary counters plus overdue/today tasks only.
         dash_top = tk.Frame(self.dashboard_tab, bg=BG)
@@ -1366,11 +1285,11 @@ class PetCareApp:
         frame.pack(fill="both", expand=True)
         self.due_tree.bind("<Double-1>", self.open_due_selected)
         self.due_tree.bind("<Return>", self.open_due_selected)
-        self.due_hint = label(attention, "Double-click a task to open its cat.",
+        self.due_hint = label(attention, "Double-click a task to open its pet.",
                               bg=BG, fg=MUTED, size=9)
         self.due_hint.pack(anchor="w", pady=(5, 0))
 
-        # Cat Profiles: original live search and cards on their own tab.
+        # Pet Profiles: original live search and cards on their own tab.
         profiles_top = tk.Frame(self.profiles_tab, bg=BG)
         profiles_top.pack(fill="x", pady=(13, 10))
         label(profiles_top, "My cat profiles", size=20,
@@ -1407,6 +1326,25 @@ class PetCareApp:
         self.install_menu()
         self.refresh_views()
 
+    def manage_medication(self, action):
+        selected = self.med_tree.selection()
+        if not selected:
+            messagebox.showinfo("Select medication", "Select a medication first.", parent=self.root)
+            return
+        record_id = int(selected[0])
+        try:
+            if action == "edit":
+                TaskDialog(self, record_id=record_id)
+                return
+            if action == "toggle":
+                store.toggle_record_status(self.uid, record_id)
+            elif messagebox.askyesno("Delete medication", "Permanently delete this medication?",
+                                     parent=self.root, icon="warning"):
+                store.delete_record(self.uid, record_id)
+            self.refresh_views()
+        except (ValueError, *ERRORS) as exc:
+            messagebox.showerror("Medication", str(exc), parent=self.root)
+
     def clear_cat_search(self):
         self.cat_search.set("")
 
@@ -1417,9 +1355,16 @@ class PetCareApp:
             cats = store.list_cats(self.uid)
             stats = store.dashboard_stats(self.uid)
             due = store.due_records(self.uid)
+            medications = store.list_medications(self.uid)
         except ERRORS as exc:
-            messagebox.showerror("Couldn't load your cats", str(exc), parent=self.root)
+            messagebox.showerror("Couldn't load your pets", str(exc), parent=self.root)
             return
+        self.med_tree.delete(*self.med_tree.get_children())
+        for record in sorted(medications, key=task_priority_key):
+            self.med_tree.insert("", "end", iid=str(record["record_id"]), values=(
+                record["cat_name"], record["task"], record["dose"] or "Not set",
+                record["frequency"] or "Not set", record["duration"] or "Not set",
+                record["next_due"] or "", task_attention_status(record), record["completed_at"] or ""))
         for key, value in stats.items():
             self.stats_widgets[key].configure(text=str(value))
         for child in self.cards_frame.winfo_children():
@@ -1443,7 +1388,7 @@ class PetCareApp:
             info = tk.Frame(row, bg=WHITE)
             info.pack(side="left", fill="x", expand=True, padx=16, pady=12)
             label(info, cat["name"], size=15, bold=True).pack(anchor="w")
-            subtitle = (cat["breed"] or "Breed not specified")
+            subtitle = cat["species"] + " • " + (cat["breed"] or "Breed not specified")
             if cat["birthday"]:
                 subtitle += f"  •  Born {cat['birthday']}"
             label(info, subtitle, fg=MUTED).pack(anchor="w", pady=2)
@@ -1452,7 +1397,7 @@ class PetCareApp:
             actions = tk.Frame(row, bg=WHITE)
             actions.pack(side="right", padx=14, pady=12)
             cat_id = cat["cat_id"]
-            button(actions, "Open cat", lambda cid=cat_id: self.open_cat(cid)).pack(
+            button(actions, "Open pet", lambda cid=cat_id: self.open_cat(cid)).pack(
                 side="left", padx=(0, 8))
             button(actions, "+ Task",
                    lambda cid=cat_id: self.quick_task(cid), color=GREEN).pack(side="left")
@@ -1465,7 +1410,7 @@ class PetCareApp:
             text=f"{today_count} due today  •  {overdue_count} overdue  •  "
                  "All cats in your account")
         self.due_hint.configure(text=(
-            "Double-click a task to open its cat, or select it and mark complete."
+            "Double-click a task to open its pet, or select it and mark complete."
             if due else "All caught up! No tasks due today or overdue."))
         for record in due:
             status = task_attention_status(record, today)
@@ -1574,7 +1519,7 @@ class PetCareApp:
         try:
             cat = store.get_cat(self.uid, cat_id)
         except ERRORS as exc:
-            messagebox.showerror("Cat unavailable", str(exc), parent=self.root)
+            messagebox.showerror("Pet unavailable", str(exc), parent=self.root)
             return
         self.cat_windows[cat_id] = CatWindow(self, cat)
     def open_day(self, day):
@@ -1590,14 +1535,14 @@ class PetCareApp:
     def add_cat(self):
         CatDialog(self)
 
-    def quick_task(self, cat_id=None):
+    def quick_task(self, cat_id=None, category=None):
         cats = store.list_cats(self.uid)
         if not cats:
             messagebox.showinfo("Add a cat first", "Create a cat profile before adding a task.",
                                 parent=self.root)
             self.add_cat()
             return
-        TaskDialog(self, cat_id=cat_id)
+        TaskDialog(self, cat_id=cat_id, category=category)
 
     def logout(self):
         if self.calendar_window is not None:
@@ -1619,7 +1564,7 @@ class PetCareApp:
     def delete_my_account(self):
         name = self.user["username"]
         answer = simpledialog.askstring(
-            "Delete my account", "This permanently deletes your account, its cats, "
+            "Delete my account", "This permanently deletes your account, its pets, "
             "and all their care records.\n\nType your username to continue:",
             parent=self.root,
         )
@@ -1634,7 +1579,7 @@ class PetCareApp:
             return
         if not messagebox.askyesno(
                 "Permanently delete?",
-                "Permanently delete this account and all of its cats and records?\n"
+                "Permanently delete this account and all of its pets and records?\n"
                 "This cannot be undone.", icon="warning", parent=self.root):
             return
         try:
@@ -1673,7 +1618,7 @@ class PetCareApp:
             except (OSError, *ERRORS) as exc:
                 messagebox.showerror("Export failed", str(exc), parent=self.root)
             else:
-                messagebox.showinfo("Export complete", "Your cats and records were exported.\n"
+                messagebox.showinfo("Export complete", "Your pets and records were exported.\n"
                                     "Keep this file somewhere safe.", parent=self.root)
 
     def run(self):
@@ -1687,7 +1632,7 @@ class DailyTaskWindow:
     def __init__(self, app):
         self.app = app
         self.top = tk.Toplevel(app.root)
-        self.top.title("Daily task list | Cat Care")
+        self.top.title("Daily task list | PetCare")
         self.top.geometry("860x510")
         self.top.minsize(670, 360)
         self.top.configure(bg=BG)
@@ -1722,7 +1667,7 @@ class DailyTaskWindow:
         actions.pack(fill="x", padx=22, pady=(0, 18))
         button(actions, "Mark selected complete", self.complete_selected,
                color=GREEN).pack(side="left")
-        button(actions, "Open selected cat", self.open_cat).pack(
+        button(actions, "Open selected pet", self.open_cat).pack(
             side="left", padx=8)
         button(actions, "Refresh", self.refresh,
                color=PALE_BLUE, text_color=BLUE_DARK).pack(side="left")
@@ -1749,7 +1694,7 @@ class DailyTaskWindow:
         self.summary.configure(text=f"{len(due) - overdue} due today  •  "
                                     f"{overdue} overdue")
         self.hint.configure(text=(
-            "Double-click a task to open its cat, or select a task to mark complete."
+            "Double-click a task to open its pet, or select a task to mark complete."
             if due else "You're all caught up! No tasks are due today or overdue."))
         for record in due:
             status = task_attention_status(record, today)
@@ -1798,104 +1743,6 @@ class DailyTaskWindow:
             self.top.destroy()
 
 
-class EmailSettingsDialog:
-    """Account-specific reminder preferences; never asks for an SMTP password."""
-
-    def __init__(self, app):
-        self.app = app
-        self.top = tk.Toplevel(app.root)
-        app.track_dialog(self.top)
-        self.top.title("Email reminders | Cat Care")
-        self.top.geometry("550x370")
-        self.top.minsize(480, 350)
-        self.top.configure(bg=WHITE)
-        self.top.transient(app.root)
-        prefs = store.get_email_preferences(app.uid)
-        self.test_results = queue.Queue()
-        self.testing = False
-
-        area = tk.Frame(self.top, bg=WHITE, padx=23, pady=20)
-        area.pack(fill="both", expand=True)
-        area.columnconfigure(1, weight=1)
-        label(area, "Email reminder settings", size=16, bold=True).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
-        label(area, "Email address", bold=True).grid(row=1, column=0,
-                                                    sticky="w", pady=8)
-        self.email = ttk.Entry(area, width=34)
-        self.email.grid(row=1, column=1, sticky="ew", pady=8)
-        self.email.insert(0, prefs["email"])
-
-        self.enabled = tk.BooleanVar(value=prefs["enabled"])
-        ttk.Checkbutton(area, text="Send reminders for upcoming and overdue tasks",
-                        variable=self.enabled).grid(row=2, column=0, columnspan=2,
-                                                    sticky="w", pady=(8, 12))
-        label(area, "Remind me", bold=True).grid(row=3, column=0, sticky="w", pady=8)
-        self.days = ttk.Combobox(area, state="readonly", width=19,
-                                 values=("On the due date", "1 day ahead",
-                                         "3 days ahead", "7 days ahead"))
-        self.days.grid(row=3, column=1, sticky="w", pady=8)
-        self.days.current(NOTIFICATION_LEAD_DAYS.index(prefs["lead_days"]))
-        info = ("SMTP environment variables: configured."
-                if smtp_configured() else
-                "SMTP not configured. Set credentials using the README instructions.")
-        label(area, info, fg=GREEN if smtp_configured() else RED,
-              size=9).grid(row=4, column=0, columnspan=2, sticky="w", pady=(12, 3))
-        label(area, "Emails send while the app is open; to send when closed, "
-                    "schedule the --send-reminders command.",
-              fg=MUTED, size=9, wraplength=490).grid(
-                  row=5, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self.feedback = label(area, "", fg=GREEN, size=9)
-        self.feedback.grid(row=6, column=0, columnspan=2, sticky="w")
-        actions = tk.Frame(area, bg=WHITE)
-        actions.grid(row=7, column=0, columnspan=2, sticky="e", pady=(14, 0))
-        button(actions, "Send test email", self.send_test,
-               color=PALE_BLUE, text_color=BLUE).pack(side="left", padx=8)
-        button(actions, "Save", self.save).pack(side="left")
-        button(actions, "Close", self.top.destroy,
-               color=PALE_BLUE, text_color=BLUE).pack(side="left", padx=(8, 0))
-
-    def save(self):
-        try:
-            store.set_email_preferences(
-                self.app.uid, self.email.get(), self.enabled.get(),
-                NOTIFICATION_LEAD_DAYS[self.days.current()])
-        except (ValueError, *ERRORS) as exc:
-            messagebox.showerror("Could not save settings", str(exc), parent=self.top)
-            return False
-        self.feedback.configure(text="Settings saved.", fg=GREEN)
-        return True
-
-    def send_test(self):
-        if self.testing or not self.save():
-            return
-        self.testing = True
-        self.feedback.configure(text="Sending test email...", fg=MUTED)
-        def worker():
-            try:
-                store.send_test_email(self.app.uid)
-            except Exception as exc:
-                self.test_results.put(str(exc))
-            else:
-                self.test_results.put(None)
-        threading.Thread(target=worker, daemon=True).start()
-        self.top.after(150, self.show_test_result)
-
-    def show_test_result(self):
-        if not self.top.winfo_exists():
-            return
-        try:
-            error = self.test_results.get_nowait()
-        except queue.Empty:
-            self.top.after(150, self.show_test_result)
-            return
-        self.testing = False
-        if error:
-            self.feedback.configure(text="Test failed. Check SMTP settings.", fg=RED)
-            messagebox.showerror("Email test failed", error, parent=self.top)
-        else:
-            self.feedback.configure(text="Test email sent! Check your inbox.", fg=GREEN)
-
-
 class CatDialog:
     """Add a new cat; profiles can also be edited from their individual window."""
     def __init__(self, app):
@@ -1904,7 +1751,7 @@ class CatDialog:
         # Use the same native appearance as the parent.
         app.track_dialog(self.top)
         self.top.title("Add a cat")
-        self.top.geometry("490x460")
+        self.top.geometry("490x475")
         self.top.configure(bg=WHITE)
         self.top.transient(app.root)
         area = tk.Frame(self.top, bg=WHITE, padx=24, pady=22)
@@ -1942,12 +1789,13 @@ class CatDialog:
 
 
 class CatWindow:
-    """A separate window with organized task tabs for one selected cat."""
+    """A separate window with organized task tabs for one selected pet."""
     TAB_GROUPS = (
         ("To do", None),
         ("Feeding", ("Feeding",)),
         ("Medication", ("Medication",)),
-        ("Health", ("Vaccination", "Vet Visit", "Weight")),
+        ("Vaccinations", ("Vaccination",)),
+        ("Health", ("Vet Visit", "Weight")),
         ("Grooming / Other", ("Grooming", "Other")),
         ("All records", "all"),
     )
@@ -1957,7 +1805,7 @@ class CatWindow:
         self.cat_id = cat["cat_id"]
         self.top = tk.Toplevel(app.root)
         # Use the same native appearance as the parent.
-        self.top.title(f"{cat['name']} | Cat Care")
+        self.top.title(f"{cat['name']} | PetCare")
         self.top.geometry("1040x670")
         self.top.minsize(760, 500)
         self.top.configure(bg=BG)
@@ -1995,7 +1843,8 @@ class CatWindow:
             status_filter.bind("<<ComboboxSelected>>",
                                lambda event: self.refresh())
             self.status_filters[title] = status_filter
-            label(page, "Sorted: Overdue → Due today → Upcoming → No due date → Completed",
+            label(page, ("Sorted by due date (earliest first; undated last)" if title == "Vaccinations" else
+                         "Sorted: Overdue → Due today → Upcoming → No due date → Completed"),
                   fg=MUTED, size=9).pack(anchor="w", padx=14, pady=(0, 7))
             outer, tree = make_tree(
                 page,
@@ -2007,7 +1856,8 @@ class CatWindow:
             outer.pack(fill="both", expand=True, padx=12, pady=(0, 8))
             row = tk.Frame(page, bg=WHITE)
             row.pack(fill="x", padx=12, pady=(0, 12))
-            button(row, "+ New task", self.add_task).pack(side="left")
+            button(row, "+ Add Medication" if title == "Medication" else "+ New task",
+                   lambda g=categories: self.add_task(g[0] if isinstance(g, tuple) and len(g) == 1 else None)).pack(side="left")
             button(row, "Edit selected", lambda t=tree: self.edit_selected(t),
                    color=PALE_BLUE, text_color=BLUE).pack(side="left", padx=7)
             button(row, "Complete / reopen", lambda t=tree: self.toggle_selected(t),
@@ -2037,7 +1887,7 @@ class CatWindow:
         buttons = tk.Frame(profile, bg=WHITE)
         buttons.grid(row=6, column=0, columnspan=2, sticky="w", pady=(16, 0))
         button(buttons, "Save profile", self.save_profile).pack(side="left")
-        button(buttons, "Delete cat", self.delete_cat, color="#f8e2e6",
+        button(buttons, "Delete profile", self.delete_cat, color="#f8e2e6",
                text_color=RED).pack(side="left", padx=12)
         self.refresh()
 
@@ -2048,9 +1898,9 @@ class CatWindow:
 
     def refresh(self):
         cat = store.get_cat(self.app.uid, self.cat_id)
-        self.top.title(f"{cat['name']} | Cat Care")
+        self.top.title(f"{cat['name']} | PetCare")
         self.name_label.configure(text=cat["name"])
-        self.subtitle.configure(text=(cat["breed"] or "Breed not specified") +
+        self.subtitle.configure(text=cat["species"] + " • " + (cat["breed"] or "Breed not specified") +
                                 (f"   •   Born {cat['birthday']}" if cat["birthday"] else ""))
         records = store.list_records(self.app.uid, self.cat_id)
         today = date.today().isoformat()
@@ -2066,7 +1916,8 @@ class CatWindow:
             chosen_filter = self.status_filters[title].get()
             selected = [r for r in selected
                         if matches_status_filter(r, chosen_filter, today)]
-            selected.sort(key=lambda r: task_priority_key(r, today))
+            selected.sort(key=vaccination_due_key if title == "Vaccinations" else
+                          lambda r: task_priority_key(r, today))
             for record in selected:
                 display_status = task_attention_status(record, today)
                 tag = {"Overdue": "overdue", "Due today": "today",
@@ -2086,8 +1937,8 @@ class CatWindow:
             return None
         return int(selected[0])
 
-    def add_task(self):
-        TaskDialog(self.app, cat_id=self.cat_id, parent=self.top)
+    def add_task(self, category=None):
+        TaskDialog(self.app, cat_id=self.cat_id, parent=self.top, category=category)
 
     def edit_selected(self, tree):
         record_id = self._selected_record(tree)
@@ -2135,13 +1986,13 @@ class CatWindow:
     def delete_cat(self):
         cat = store.get_cat(self.app.uid, self.cat_id)
         if not messagebox.askyesno(
-                "Delete cat", f"Delete {cat['name']} and all their care records?\n"
+                "Delete profile", f"Delete {cat['name']} and all their care records?\n"
                 "This cannot be undone.", icon="warning", parent=self.top):
             return
         try:
             store.delete_cat(self.app.uid, self.cat_id)
         except ERRORS as exc:
-            messagebox.showerror("Could not delete cat", str(exc), parent=self.top)
+            messagebox.showerror("Could not delete pet", str(exc), parent=self.top)
             return
         self.close()
         self.app.refresh_views()
@@ -2256,7 +2107,7 @@ class CalendarWindow:
     def __init__(self, app):
         self.app = app
         self.top = tk.Toplevel(app.root)
-        self.top.title("Care Calendar | Cat Care")
+        self.top.title("Care Calendar | PetCare")
         self.top.geometry("800x640")
         self.top.minsize(610, 500)
         self.top.configure(bg=BG)
@@ -2377,7 +2228,7 @@ class DayTasksWindow:
         self.app = app
         self.day = day
         self.top = tk.Toplevel(app.root)
-        self.top.title(f"Tasks for {day.isoformat()} | Cat Care")
+        self.top.title(f"Tasks for {day.isoformat()} | PetCare")
         self.top.geometry("780x440")
         self.top.minsize(620, 320)
         self.top.configure(bg=BG)
@@ -2403,7 +2254,7 @@ class DayTasksWindow:
         actions = tk.Frame(self.top, bg=BG)
         actions.pack(fill="x", padx=22, pady=(0, 18))
         button(actions, "Complete / reopen", self.toggle, color=GREEN).pack(side="left")
-        button(actions, "Open selected cat", self.open_cat).pack(side="left", padx=8)
+        button(actions, "Open selected pet", self.open_cat).pack(side="left", padx=8)
         button(actions, "Close", self.close, color=PALE_BLUE,
                text_color=BLUE).pack(side="right")
         self.refresh()
@@ -2474,22 +2325,24 @@ class DayTasksWindow:
 
 class TaskDialog:
     """Quick add/edit: choose a cat, preset task, and a due-date shortcut."""
-    def __init__(self, app, cat_id=None, record_id=None, parent=None):
+    def __init__(self, app, cat_id=None, record_id=None, parent=None, category=None):
         self.app = app
         self.record_id = record_id
         self.parent = parent if parent is not None else app.root
         self.top = tk.Toplevel(self.parent)
         # Use the same native appearance as the parent.
         app.track_dialog(self.top)
-        self.top.title("Edit care record" if record_id else "Quick add a task")
-        self.top.geometry("590x660")
-        self.top.minsize(490, 560)
+        self.top.title("Edit care record" if record_id else
+                       ("Add Medication" if category == "Medication" else "Quick add a task"))
+        self.top.geometry("650x730")
+        self.top.minsize(590, 690)
         self.top.configure(bg=WHITE)
         self.top.transient(self.parent)
-        container = tk.Frame(self.top, bg=WHITE, padx=25, pady=20)
+        container = tk.Frame(self.top, bg=WHITE, padx=25, pady=16)
         container.pack(fill="both", expand=True)
         container.columnconfigure(1, weight=1)
-        label(container, "Edit care record" if record_id else "Quick add a task",
+        label(container, "Edit care record" if record_id else
+              ("Add Medication" if category == "Medication" else "Quick add a task"),
               size=17, bold=True).grid(row=0, column=0, columnspan=2,
                                        sticky="w", pady=(0, 4))
         label(container, "Choose a common task or type your own.",
@@ -2518,10 +2371,13 @@ class TaskDialog:
         self.category = ttk.Combobox(container, values=db.CATEGORIES,
                                      state="readonly", width=30)
         self.category.grid(row=3, column=1, sticky="ew", pady=8)
-        self.category.set("Feeding")
+        self.category.set(category or "Feeding")
+        if category is not None:
+            self.category.configure(state="disabled")
 
-        label(container, "Task *", bold=True).grid(row=4, column=0, sticky="w", pady=8)
-        self.task = ttk.Combobox(container, values=TASK_IDEAS["Feeding"], width=30)
+        self.task_label = label(container, "Task *", bold=True)
+        self.task_label.grid(row=4, column=0, sticky="w", pady=8)
+        self.task = ttk.Combobox(container, values=TASK_IDEAS[self.category.get()], width=30)
         self.task.grid(row=4, column=1, sticky="ew", pady=8)
         self.category.bind("<<ComboboxSelected>>", self.category_changed)
 
@@ -2550,15 +2406,27 @@ class TaskDialog:
         label(container, "Dates: YYYY-MM-DD. Next due may be left blank.",
               fg=MUTED, size=9).grid(row=9, column=1, sticky="w", pady=(0, 8))
         label(container, "Notes", bold=True).grid(row=10, column=0, sticky="nw", pady=8)
-        self.notes = tk.Text(container, height=4, bg=WHITE, fg=TEXT,
+        self.notes = tk.Text(container, height=3, bg=WHITE, fg=TEXT,
                              relief="solid", bd=1, wrap="word",
                              font=("Arial", 10))
         self.notes.grid(row=10, column=1, sticky="nsew", pady=8)
+        self.med_fields = tk.Frame(container, bg=WHITE)
+        self.med_fields.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 3))
+        self.med_fields.columnconfigure((0, 1, 2), weight=1, uniform="med")
+        self.med_entries = {}
+        for col, (key, caption) in enumerate((("dose", "Dose *"), ("frequency", "Frequency *"), ("duration", "Duration *"))):
+            label(self.med_fields, caption, bold=True).grid(row=0, column=col, sticky="w", padx=4)
+            box = ttk.Entry(self.med_fields, width=16)
+            box.grid(row=1, column=col, sticky="ew", padx=4, pady=(3, 0))
+            self.med_entries[key] = box
+        label(self.med_fields, "Duration is a note; set Repeat to Never for the last dose.",
+              fg=MUTED, size=9).grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(4, 0))
+        self.category_changed(clear_task=False)
         controls = tk.Frame(container, bg=WHITE)
-        controls.grid(row=11, column=0, columnspan=2, sticky="e", pady=(15, 0))
+        controls.grid(row=12, column=0, columnspan=2, sticky="e", pady=(15, 0))
         button(controls, "Cancel", self.top.destroy, color=PALE_BLUE,
                text_color=BLUE).pack(side="left", padx=8)
-        button(controls, "Save changes" if record_id else "Add task",
+        button(controls, "Save changes" if record_id else "Save",
                self.save).pack(side="left")
 
         if record_id is not None:
@@ -2572,6 +2440,8 @@ class TaskDialog:
                         self.cat_choice.configure(state="disabled")
                     break
             self.category.set(record["category"])
+            if record["category"] == "Medication":
+                self.category.configure(state="disabled")
             self.category_changed(clear_task=False)
             self.task.set(record["task"])
             self.record_date.delete(0, "end")
@@ -2580,10 +2450,18 @@ class TaskDialog:
             self.due_date.insert(0, record["next_due"] or "")
             self.notes.insert("1.0", record["notes"] or "")
             self.repeat.set(record["repeat_interval"])
+            for key, box in self.med_entries.items():
+                box.insert(0, record[key] or "")
         self.task.focus_set()
 
     def category_changed(self, event=None, clear_task=True):
         self.task.configure(values=TASK_IDEAS.get(self.category.get(), ()))
+        self.task_label.configure(text="Medication name *" if self.category.get() == "Medication" else "Task *")
+        if hasattr(self, "med_fields"):
+            if self.category.get() == "Medication":
+                self.med_fields.grid()
+            else:
+                self.med_fields.grid_remove()
         if clear_task:
             self.task.set("")
 
@@ -2607,10 +2485,11 @@ class TaskDialog:
                       require_date(self.record_date.get(), "Record date"),
                       require_date(self.due_date.get(), "Next due", optional=True),
                       text_value(self.notes), self.repeat.get())
+            medication = {key: box.get() for key, box in self.med_entries.items()}
             if self.record_id is None:
-                store.add_record(self.app.uid, *fields)
+                store.add_record(self.app.uid, *fields, **medication)
             else:
-                store.update_record(self.app.uid, self.record_id, *fields)
+                store.update_record(self.app.uid, self.record_id, *fields, **medication)
         except (ValueError, *ERRORS) as exc:
             messagebox.showerror("Could not save task", str(exc), parent=self.top)
             return
@@ -2619,26 +2498,4 @@ class TaskDialog:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 2 and sys.argv[1] == "--send-reminders":
-        # No Tk window is needed. Configure this command in the OS scheduler
-        # for reminders to run when the desktop application is closed.
-        try:
-            store.init()
-            outcome = store.send_due_notifications()
-            print(f"Email digests sent: {outcome['users_sent']}; "
-                  f"tasks reminded: {outcome['tasks_notified']}")
-            for error in outcome["errors"]:
-                print("Error:", error, file=sys.stderr)
-            sys.exit(bool(outcome["errors"]))
-        except (sqlite3.Error, OSError, AccountError) as exc:
-            print("Cannot send reminders:", exc, file=sys.stderr)
-            sys.exit(1)
-    elif len(sys.argv) > 1:
-        print("Usage: python PetManagementApp.py [--send-reminders]", file=sys.stderr)
-        sys.exit(2)
-    else:
-        try:
-            PetCareApp().run()
-        except (sqlite3.Error, OSError) as error:
-            print("Unable to start Cat Care:", error, file=sys.stderr)
-            raise
+    PetCareApp().run()
