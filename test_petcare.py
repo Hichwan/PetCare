@@ -1,10 +1,7 @@
-"""Headless automated regression tests. No email is ever sent over the network."""
+"""Headless automated regression tests. Uses isolated temporary SQLite databases."""
 
 import csv
 import json
-import os
-import subprocess
-import sys
 import sqlite3
 import tempfile
 import unittest
@@ -15,6 +12,9 @@ from unittest.mock import patch
 
 import database as db
 import PetManagementApp as app
+
+
+MEDICATION = {"dose": "1 tablet", "frequency": "Daily", "duration": "7 days"}
 
 
 class PetCareTests(unittest.TestCase):
@@ -37,7 +37,7 @@ class PetCareTests(unittest.TestCase):
                  task="Medication"):
         record_date = min("2026-11-19", due) if due else "2026-11-19"
         return app.add_record(uid or self.alice, cat or self.cat, "Medication", task,
-                              record_date, due, "once with food", repeat)
+                              record_date, due, "once with food", repeat, **MEDICATION)
 
     def test_registration_login_hash_and_user_isolation(self):
         self.assertEqual(app.login("ALICE", "password123")["user_id"], self.alice)
@@ -111,7 +111,7 @@ class PetCareTests(unittest.TestCase):
                      if r["record_id"] != initial)
         app.update_record(self.alice, child["record_id"], self.cat,
                           child["category"], "Changed", child["record_date"],
-                          child["next_due"], child["notes"], "Monthly")
+                          child["next_due"], child["notes"], "Monthly", **MEDICATION)
         with self.assertRaises(app.AccountError):
             app.toggle_record_status(self.alice, initial)
         self.assertEqual(app.get_record(self.alice, initial)["status"], "Completed")
@@ -143,7 +143,7 @@ class PetCareTests(unittest.TestCase):
     def test_edit_repeat_and_exports(self):
         rec = self.add_task()
         app.update_record(self.alice, rec, self.cat, "Medication", "Medication",
-                          "2026-11-19", "2026-11-20", "once with food", "Daily")
+                          "2026-11-19", "2026-11-20", "once with food", "Daily", **MEDICATION)
         self.assertEqual(app.get_record(self.alice, rec)["repeat_interval"], "Daily")
         path = Path(self.tmp.name) / "care.csv"
         app.export_records_csv(self.alice, path)
@@ -156,83 +156,10 @@ class PetCareTests(unittest.TestCase):
         self.assertEqual(data["cats"][0]["records"][0]["repeat_interval"], "Daily")
         self.assertEqual(len(data["cats"]), 1)
 
-    def test_email_preferences_validation_and_owner_scoping(self):
-        self.assertEqual(app.get_email_preferences(self.alice)["enabled"], False)
-        app.set_email_preferences(self.alice, "alice@example.com", True, 3)
-        self.assertEqual(app.get_email_preferences(self.alice),
-                         {"email": "alice@example.com", "enabled": True,
-                          "lead_days": 3})
-        self.assertEqual(app.get_email_preferences(self.bob)["email"], "")
-        with self.assertRaises(app.AccountError):
-            app.set_email_preferences(self.alice, "evil@example.com\nBcc: foo", True, 1)
-        with self.assertRaises(app.AccountError):
-            app.set_email_preferences(self.alice, "", True, 1)
-        with self.assertRaises(app.AccountError):
-            app.set_email_preferences(self.alice, "alice@example.com", True, 4)
 
-    def test_notification_digest_lead_time_and_deduplication(self):
-        self.add_task("2026-11-21", "Daily")
-        future = self.add_task("2026-12-05", task="Future medication")
-        self.add_task("2026-11-17", task="Overdue medication")
-        self.add_task("2026-11-20", cat=self.bobcat, uid=self.bob, task="Bob medication")
-        app.set_email_preferences(self.alice, "alice@example.com", True, 1)
-        seen = []
-        sender = lambda to, subject, body: seen.append((to, subject, body))
-        first = app.send_due_notifications(today="2026-11-20", smtp_sender=sender)
-        self.assertEqual(first, {"users_sent": 1, "tasks_notified": 2, "errors": []})
-        self.assertEqual(len(seen), 1)
-        self.assertIn("Luna", seen[0][2])
-        self.assertNotIn("Future medication", seen[0][2])
-        self.assertNotIn("Bob medication", seen[0][2])
-        second = app.send_due_notifications(date(2026, 11, 20), sender)
-        self.assertEqual(second["tasks_notified"], 0)
-        self.assertEqual(len(seen), 1)
-        # If a due date changes after a delivery, the new due date can be notified.
-        app.update_record(self.alice, future, self.cat, "Medication", "Future medication",
-                          "2026-11-19", "2026-11-21", "", "Never")
-        again = app.send_due_notifications(date(2026, 11, 20), sender)
-        self.assertEqual(again["tasks_notified"], 1)
 
-    def test_notification_send_failure_retries_and_does_not_log(self):
-        rec = self.add_task()
-        app.set_email_preferences(self.alice, "alice@example.com", True, 0)
-        def fail(*args):
-            raise OSError("simulated SMTP outage")
-        outcome = app.send_due_notifications(date(2026, 11, 20), fail)
-        self.assertEqual(outcome["tasks_notified"], 0)
-        self.assertEqual(len(outcome["errors"]), 1)
-        delivery = []
-        outcome = app.send_due_notifications(date(2026, 11, 20),
-                                             lambda *args: delivery.append(args))
-        self.assertEqual(outcome["tasks_notified"], 1)
-        self.assertEqual(len(delivery), 1)
-        app.delete_record(self.alice, rec)
-        with closing(db.get_connection()) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM notification_delivery")
-                             .fetchone()[0], 0)
 
-    def test_email_disable_reminders_and_future_reminders(self):
-        self.add_task()
-        app.set_email_preferences(self.alice, "alice@example.com", False, 1)
-        seen = []
-        result = app.send_due_notifications(date(2026, 11, 20),
-                                            lambda *args: seen.append(args))
-        self.assertEqual(result["users_sent"], 0)
-        self.assertFalse(seen)
 
-    def test_delete_account_removes_email_preferences_and_records(self):
-        rec = self.add_task(repeat="Daily")
-        app.set_email_preferences(self.alice, "alice@example.com", True, 1)
-        app.send_due_notifications(date(2026, 11, 20), lambda *args: None)
-        app.delete_account(self.alice, "password123")
-        with closing(db.get_connection()) as conn:
-            self.assertIsNone(conn.execute(
-                "SELECT * FROM email_preference WHERE user_id = ?", (self.alice,)
-            ).fetchone())
-            self.assertIsNone(conn.execute(
-                "SELECT * FROM notification_delivery WHERE record_id = ?", (rec,)
-            ).fetchone())
-        self.assertEqual(len(app.list_cats(self.bob)), 1)
 
     def test_month_end_anchor_survives_multiple_completions(self):
         rec = self.add_task("2026-01-31", "Monthly")
@@ -244,45 +171,7 @@ class PetCareTests(unittest.TestCase):
         self.assertEqual(march["next_due"], "2026-03-31")
         self.assertEqual(march["repeat_interval"], "Monthly")
 
-    def test_scheduled_cli_headless_without_smtp_does_not_fake_delivery(self):
-        self.add_task("2020-01-01")
-        app.set_email_preferences(self.alice, "alice@example.com", True, 1)
-        env = os.environ.copy()
-        for key in ("PETCARE_SMTP_HOST", "PETCARE_SMTP_USERNAME",
-                    "PETCARE_SMTP_PASSWORD", "PETCARE_SMTP_FROM"):
-            env.pop(key, None)
-        env["PETCARE_DB_PATH"] = str(db.DB_PATH)
-        finished = subprocess.run(
-            [sys.executable, str(Path(app.__file__)), "--send-reminders"],
-            capture_output=True, text=True, env=env, timeout=15)
-        self.assertEqual(finished.returncode, 1)
-        self.assertIn("SMTP is not configured", finished.stderr)
-        with closing(db.get_connection()) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM notification_delivery")
-                             .fetchone()[0], 0)
 
-    def test_smtp_transport_tls_mocked(self):
-        creds = {
-            "PETCARE_SMTP_HOST": "mail.example.com",
-            "PETCARE_SMTP_USERNAME": "sender",
-            "PETCARE_SMTP_PASSWORD": "secret",
-            "PETCARE_SMTP_FROM": "sender@example.com",
-            "PETCARE_SMTP_PORT": "587",
-        }
-        with patch.dict(app.os.environ, creds):
-            with patch.object(app.smtplib, "SMTP") as smtp:
-                app.send_email("recipient@example.com", "Hello", "Body")
-                smtp.assert_called_once_with("mail.example.com", 587, timeout=12)
-                channel = smtp.return_value.__enter__.return_value
-                channel.starttls.assert_called_once()
-                channel.login.assert_called_once_with("sender", "secret")
-                message = channel.send_message.call_args.args[0]
-                self.assertEqual(message["To"], "recipient@example.com")
-        creds["PETCARE_SMTP_PORT"] = "465"
-        with patch.dict(app.os.environ, creds):
-            with patch.object(app.smtplib, "SMTP_SSL") as smtp_ssl:
-                app.send_email("recipient@example.com", "Hello", "Body")
-                smtp_ssl.assert_called_once()
 
     def test_migration_preserves_existing_records(self):
         with closing(db.get_connection()) as conn:
@@ -299,6 +188,121 @@ class PetCareTests(unittest.TestCase):
                 (old_cat,)).fetchone()[0], "Never")
             self.assertIsNotNone(conn.execute(
                 "SELECT name FROM cat WHERE cat_id = ?", (old_cat,)).fetchone())
+
+
+    def test_medication_crud_persistence_and_completion(self):
+        rec = self.add_task(task="Example medication")
+        self.assertEqual(app.get_record(self.alice, rec)["dose"], "1 tablet")
+        app.update_record(self.alice, rec, self.cat, "Medication", "Updated example",
+                          "2026-11-19", "2026-11-20", "Example notes", "Never",
+                          dose="2 mL", frequency="Twice daily", duration="5 days")
+        app.toggle_record_status(self.alice, rec)
+        app.init()  # new connections, same persistent database
+        app.login("alice", "password123")
+        saved = app.get_record(self.alice, rec)
+        self.assertEqual((saved["task"], saved["dose"], saved["frequency"], saved["duration"]),
+                         ("Updated example", "2 mL", "Twice daily", "5 days"))
+        self.assertEqual(saved["status"], "Completed")
+        self.assertTrue(saved["completed_at"])
+        app.delete_record(self.alice, rec)
+        self.assertEqual(app.list_medications(self.alice), [])
+
+    def test_required_medication_fields_and_invalid_dates(self):
+        for field in MEDICATION:
+            with self.subTest(field=field), self.assertRaises(db.ValidationError):
+                app.add_record(self.alice, self.cat, "Medication", "Example",
+                               "2026-11-19", **{**MEDICATION, field: " "})
+        with self.assertRaises(db.ValidationError):
+            app.add_record(self.alice, self.cat, "Medication", "Example",
+                           "2026-02-30", **MEDICATION)
+        with self.assertRaises(db.ValidationError):
+            app.add_record(self.alice, self.cat, "Medication", "Example",
+                           "2026-11-20", "2026-11-19", **MEDICATION)
+        self.assertEqual(app.list_records(self.alice), [])
+        rec = self.add_task()
+        with self.assertRaises(db.ValidationError):
+            app.update_record(self.alice, rec, self.cat, "Medication", "Changed",
+                              "2026-11-19", dose="", frequency="Daily", duration="1 day")
+        self.assertEqual(app.get_record(self.alice, rec)["task"], "Medication")
+
+    def test_multiple_cats_and_delete_cascade(self):
+        second_cat = app.add_cat(self.alice, "Scout")
+        app.update_cat(self.alice, second_cat, "Scout Jr")
+        self.assertEqual(app.get_cat(self.alice, second_cat)["species"], "Cat")
+        self.add_task(cat=second_cat)
+        cat_rec = self.add_task()
+        self.assertEqual(len(app.list_medications(self.alice)), 2)
+        self.assertEqual(len(app.list_records(self.alice, second_cat)), 1)
+        with self.assertRaises(app.OwnershipError):
+            app.delete_cat(self.bob, second_cat)
+        app.delete_cat(self.alice, second_cat)
+        self.assertEqual([r["record_id"] for r in app.list_records(self.alice)], [cat_rec])
+        with closing(db.get_connection()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM care_record WHERE cat_id = ?", (second_cat,)).fetchone()[0], 0)
+
+    def test_cat_only_scope_and_legacy_preservation(self):
+        for species in ("Dog", "Rabbit", "", None):
+            with self.subTest(species=species):
+                with self.assertRaises(app.AccountError):
+                    app.add_cat(self.alice, "Invalid profile", species=species)
+                with self.assertRaises(app.AccountError):
+                    app.update_cat(self.alice, self.cat, "Changed", species=species)
+        self.assertEqual(len(app.list_cats(self.alice)), 1)
+        self.assertEqual(app.get_cat(self.alice, self.cat)["name"], "Luna")
+        # Simulate a non-cat record created by the previous multi-species version.
+        with closing(db.get_connection()) as conn, conn:
+            legacy = conn.execute("INSERT INTO cat (name, species, owner_id) VALUES (?, ?, ?)",
+                                  ("Legacy profile", "Dog", self.alice)).lastrowid
+        app.init()
+        app.update_cat(self.alice, legacy, "Legacy profile renamed")
+        self.assertEqual(app.get_cat(self.alice, legacy)["species"], "Dog")
+
+    def test_vaccinations_sort_and_due_alerts(self):
+        from datetime import timedelta
+        today = date.today()
+        for offset in (3, 0, -2):
+            day = (today + timedelta(days=offset)).isoformat()
+            app.add_record(self.alice, self.cat, "Vaccination", str(offset), day, day)
+        app.add_record(self.alice, self.cat, "Vaccination", "Undated", today.isoformat())
+        ordered = sorted(app.list_records(self.alice), key=app.vaccination_due_key)
+        self.assertEqual([r["task"] for r in ordered], ["-2", "0", "3", "Undated"])
+        self.assertEqual([r["task"] for r in app.due_records(self.alice)], ["-2", "0"])
+        self.assertEqual(app.dashboard_stats(self.alice)["due"], 2)
+
+    def test_recurrence_copies_medication_details(self):
+        rec = self.add_task(repeat="Daily")
+        app.toggle_record_status(self.alice, rec)
+        next_record = next(r for r in app.list_medications(self.alice) if r["record_id"] != rec)
+        self.assertEqual({k: next_record[k] for k in MEDICATION}, MEDICATION)
+        self.assertIsNone(next_record["completed_at"])
+
+    def test_recovery_code_single_use_and_wrong_password(self):
+        with self.assertRaises(app.AccountError):
+            app.create_recovery_code(self.alice, "incorrect")
+        code = app.create_recovery_code(self.alice, "password123")
+        with closing(db.get_connection()) as conn:
+            row = conn.execute("SELECT * FROM app_user WHERE user_id = ?", (self.alice,)).fetchone()
+            self.assertNotEqual(row["recovery_hash"], code)
+            self.assertNotEqual(row["password_hash"], "password123")
+        with self.assertRaises(app.AccountError):
+            app.reset_password("bob", code, "newpassword")
+        app.reset_password("alice", code, "newpassword")
+        with self.assertRaises(app.AccountError):
+            app.login("alice", "password123")
+        with self.assertRaises(app.AccountError):
+            app.reset_password("alice", code, "otherpassword")
+        self.assertEqual(app.login("alice", "newpassword")["user_id"], self.alice)
+        self.assertEqual(len(app.list_cats(self.alice)), 1)
+
+    def test_delete_account_preserves_other_account(self):
+        self.add_task()
+        with self.assertRaises(app.AccountError):
+            app.delete_account(self.alice, "badpassword")
+        app.delete_account(self.alice, "password123")
+        self.assertEqual(app.list_records(self.alice), [])
+        self.assertEqual(len(app.list_cats(self.bob)), 1)
+        with self.assertRaises(app.AccountError):
+            app.login("alice", "password123")
 
 
 class LegacyMigrationTests(unittest.TestCase):
@@ -331,6 +335,9 @@ class LegacyMigrationTests(unittest.TestCase):
                 self.assertEqual(tasks[0]["repeat_interval"], "Never")
                 app.init()  # Multiple launches must be idempotent.
                 self.assertEqual(len(app.list_records(user["user_id"])), 1)
+                app.delete_cat(user["user_id"], 99)
+                with closing(db.get_connection()) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM care_record").fetchone()[0], 0)
 
 
 if __name__ == "__main__":
