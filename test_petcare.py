@@ -39,6 +39,113 @@ class PetCareTests(unittest.TestCase):
         return app.add_record(uid or self.alice, cat or self.cat, "Medication", task,
                               record_date, due, "once with food", repeat, **MEDICATION)
 
+    def test_fixed_times_cross_midnight_end_and_reopen(self):
+        rid = app.add_record(self.alice, self.cat, "Medication", "Timed course",
+            "2026-12-01", "2026-12-01", repeat_interval="Daily at set times",
+            due_time="8 PM", dose_times="8 AM, 2 PM, 8 PM", course_end="2026-12-03 20:00", **MEDICATION)
+        self.assertEqual(app.toggle_record_status(self.alice, rid, target="Completed"), "2026-12-02 08:00")
+        app.toggle_record_status(self.alice, rid, target="Open")
+        self.assertEqual(len(app.list_records(self.alice)), 1)
+        expected = ["2026-12-01 20:00", "2026-12-02 08:00", "2026-12-02 14:00", "2026-12-02 20:00", "2026-12-03 08:00", "2026-12-03 14:00"]
+        for stamp in expected:
+            active = [r for r in app.list_records(self.alice) if r["status"] == "Open"]
+            self.assertEqual(len(active), 1)
+            self.assertEqual(app.display_due(active[0]), stamp)
+            app.toggle_record_status(self.alice, active[0]["record_id"], target="Completed")
+        self.assertEqual(len(app.list_records(self.alice)), 6)
+        self.assertTrue(all(r["status"] == "Completed" for r in app.list_records(self.alice)))
+
+    def test_timed_validation_and_status(self):
+        for kwargs in ({"due_time": "25:00", "interval_hours": 12},
+                       {"due_time": "08:00", "interval_hours": 0},
+                       {"due_time": "08:00", "interval_hours": 12, "course_end": "2026-12-01 08:00"}):
+            with self.assertRaises(app.AccountError):
+                app.add_record(self.alice, self.cat, "Medication", "Invalid", "2026-12-01", "2026-12-01",
+                    repeat_interval="Every N hours", **kwargs, **MEDICATION)
+        rid = app.add_record(self.alice, self.cat, "Medication", "Timed", "2026-12-01", "2026-12-01",
+                    repeat_interval="Every N hours", due_time="8 AM", interval_hours=12, **MEDICATION)
+        row = app.get_record(self.alice, rid)
+        self.assertEqual(app.task_attention_status(row, "2026-12-01", "07:59"), "Upcoming")
+        self.assertEqual(app.task_attention_status(row, "2026-12-01", "08:00"), "Due today")
+        self.assertEqual(app.task_attention_status(row, "2026-12-02", "00:00"), "Overdue")
+        self.assertEqual(app.list_records(self.bob), [])
+        path = Path(self.tmp.name) / "timed.json"
+        app.export_account_json(self.alice, path)
+        exported = json.loads(path.read_text())["cats"][0]["records"][0]
+        self.assertEqual((exported["due_time"], exported["interval_hours"]), ("08:00", 12))
+
+    def test_daily_seven_day_end_is_inclusive(self):
+        rid = app.add_record(self.alice, self.cat, "Medication", "Week course",
+                             "2026-12-01", "2026-12-01", repeat_interval="Daily",
+                             repeat_until="2026-12-07", **MEDICATION)
+        for day in range(1, 8):
+            active = [r for r in app.list_records(self.alice) if r["status"] == "Open"]
+            self.assertEqual(len(active), 1)
+            row = active[0]
+            self.assertEqual(row["next_due"], f"2026-12-{day:02}")
+            self.assertEqual(row["repeat_until"], "2026-12-07")
+            next_due = app.toggle_record_status(self.alice, row["record_id"], target="Completed")
+            self.assertEqual(next_due, f"2026-12-{day+1:02}" if day < 7 else None)
+            # An accidental second complete must never reopen or create a second successor.
+            app.toggle_record_status(self.alice, row["record_id"], target="Completed")
+        rows = app.list_records(self.alice)
+        self.assertEqual(len(rows), 7)
+        self.assertTrue(all(r["status"] == "Completed" for r in rows))
+        last = rows[0]["record_id"]
+        app.toggle_record_status(self.alice, last, target="Open")
+        app.toggle_record_status(self.alice, last, target="Completed")
+        self.assertEqual(len(app.list_records(self.alice)), 7)
+
+    def test_repeat_occurrence_count_and_reopen(self):
+        first = app.add_record(self.alice, self.cat, "Grooming", "Brush",
+                               "2026-12-01", "2026-12-01", repeat_interval="Weekly",
+                               repeat_remaining=3)
+        app.toggle_record_status(self.alice, first, target="Completed")
+        self.assertEqual(app.list_records(self.alice)[0]["repeat_remaining"], 2)
+        app.toggle_record_status(self.alice, first, target="Open")
+        self.assertEqual(len(app.list_records(self.alice)), 1)
+        for remaining in (3, 2, 1):
+            active = [r for r in app.list_records(self.alice) if r["status"] == "Open"]
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0]["repeat_remaining"], remaining)
+            app.toggle_record_status(self.alice, active[0]["record_id"], target="Completed")
+        self.assertEqual(len(app.list_records(self.alice)), 3)
+        self.assertFalse(any(r["status"] == "Open" for r in app.list_records(self.alice)))
+
+    def test_end_between_weekly_occurrences(self):
+        rid = app.add_record(self.alice, self.cat, "Other", "Weekly care", "2026-12-01",
+                             "2026-12-01", repeat_interval="Weekly", repeat_until="2026-12-10")
+        app.toggle_record_status(self.alice, rid, target="Completed")
+        last = app.list_records(self.alice)[0]
+        self.assertEqual(last["next_due"], "2026-12-08")
+        app.toggle_record_status(self.alice, last["record_id"], target="Completed")
+        self.assertEqual(len(app.list_records(self.alice)), 2)
+        self.assertFalse(any(r["status"] == "Open" for r in app.list_records(self.alice)))
+
+    def test_repeat_end_validation_edit_and_export(self):
+        for limits in ({"repeat_until": "2026-11-30"}, {"repeat_remaining": 0},
+                       {"repeat_remaining": "2.5"}, {"repeat_remaining": True},
+                       {"repeat_until": "2026-12-07", "repeat_remaining": 7}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                app.add_record(self.alice, self.cat, "Feeding", "Feed", "2026-12-01",
+                               "2026-12-01", repeat_interval="Daily", **limits)
+        with self.assertRaises(ValueError):
+            app.add_record(self.alice, self.cat, "Other", "Care", "2026-12-01",
+                           "2026-12-01", repeat_remaining=3)
+        rid = app.add_record(self.alice, self.cat, "Other", "Care", "2026-12-01",
+                             "2026-12-01", repeat_interval="Daily")
+        app.update_record(self.alice, rid, self.cat, "Other", "Care", "2026-12-01",
+                          "2026-12-01", repeat_interval="Daily", repeat_remaining=2)
+        app.init()
+        self.assertEqual(app.get_record(self.alice, rid)["repeat_remaining"], 2)
+        path = Path(self.tmp.name) / "care.csv"
+        app.export_records_csv(self.alice, path)
+        with path.open() as f:
+            self.assertEqual(next(csv.DictReader(f))["repeat_remaining"], "2")
+        path = Path(self.tmp.name) / "care.json"
+        app.export_account_json(self.alice, path)
+        self.assertEqual(json.loads(path.read_text())["cats"][0]["records"][0]["repeat_remaining"], 2)
+
     def test_registration_login_hash_and_user_isolation(self):
         self.assertEqual(app.login("ALICE", "password123")["user_id"], self.alice)
         with self.assertRaises(app.AccountError):
@@ -127,6 +234,15 @@ class PetCareTests(unittest.TestCase):
     def test_nonrepeat_toggle_does_not_spawn_tasks(self):
         rec = self.add_task()
         app.toggle_record_status(self.alice, rec)
+        rows = app.list_records(self.alice)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["record_id"], rec)
+        self.assertEqual(rows[0]["status"], "Completed")
+        self.assertTrue(rows[0]["completed_at"])
+        self.assertFalse(app.matches_status_filter(rows[0], "All open"))
+        self.assertFalse(app.matches_status_filter(rows[0], "Open"))
+        self.assertTrue(app.matches_status_filter(rows[0], "Completed"))
+        self.assertEqual(app.due_records(self.alice), [])
         app.toggle_record_status(self.alice, rec)
         self.assertEqual(len(app.list_records(self.alice)), 1)
         self.assertEqual(app.get_record(self.alice, rec)["status"], "Open")
