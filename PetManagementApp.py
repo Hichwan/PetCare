@@ -31,6 +31,8 @@ import database as db
 ITERATIONS = 420_000
 USERNAME_PATTERN = re.compile(r"[a-zA-Z0-9_.-]{3,32}\Z")
 REPEAT_OPTIONS = ("Never", "Daily", "Weekly", "Monthly", "Every 3 months", "Yearly")
+TIMED_RULES = ("Every N hours", "Daily at set times")
+MED_MODES = ("One dose", "Once daily", "Every 12 hours", "Every 8 hours", "Every 6 hours", "Every N hours", "At specific times", "Existing / advanced schedule")
 
 
 class AccountError(ValueError):
@@ -108,6 +110,14 @@ def init():
             if "recurrence_anchor_day" not in record_columns:
                 conn.execute("ALTER TABLE care_record ADD COLUMN "
                              "recurrence_anchor_day INTEGER")
+            if "repeat_until" not in record_columns:
+                conn.execute("ALTER TABLE care_record ADD COLUMN repeat_until TEXT")
+            if "repeat_remaining" not in record_columns:
+                conn.execute("ALTER TABLE care_record ADD COLUMN repeat_remaining INTEGER")
+            for column, kind in (("due_time", "TEXT"), ("dose_times", "TEXT"),
+                                 ("interval_hours", "INTEGER"), ("course_end", "TEXT")):
+                if column not in record_columns:
+                    conn.execute(f"ALTER TABLE care_record ADD COLUMN {column} {kind}")
             if "species" not in columns:
                 conn.execute("ALTER TABLE cat ADD COLUMN species TEXT NOT NULL DEFAULT 'Cat'")
             for column in ("dose", "frequency", "duration", "completed_at"):
@@ -320,7 +330,7 @@ def list_records(user_id, cat_id=None):
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name,
                    r.category, r.task, r.record_date, r.next_due,
-                   r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
+                   r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at, r.repeat_until, r.repeat_remaining, r.due_time, r.dose_times, r.interval_hours, r.course_end
             FROM care_record r
             JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ?
@@ -333,7 +343,7 @@ def get_record(user_id, record_id):
     with closing(db.get_connection()) as conn:
         row = conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at, r.repeat_until, r.repeat_remaining, r.due_time, r.dose_times, r.interval_hours, r.course_end
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE r.record_id = ? AND c.owner_id = ?
         """, (record_id, user_id)).fetchone()
@@ -343,11 +353,30 @@ def get_record(user_id, record_id):
 
 
 def _repeat_interval(value, next_due):
-    if value not in REPEAT_OPTIONS:
+    if value not in REPEAT_OPTIONS + TIMED_RULES:
         raise AccountError("Choose a valid repeat interval.")
     if value != "Never" and not next_due:
         raise AccountError("A recurring task needs a Next due date.")
     return value
+
+
+def _repeat_limits(interval, due, until, remaining):
+    until = db._date(until, "Repeat end date")
+    if remaining is None or remaining == "":
+        remaining = None
+    else:
+        if isinstance(remaining, bool) or not str(remaining).strip().isascii() or not str(remaining).strip().isdigit():
+            raise AccountError("Occurrences left must be a positive whole number.")
+        remaining = int(remaining)
+        if not 1 <= remaining <= 1_000_000:
+            raise AccountError("Occurrences left must be between 1 and 1,000,000.")
+    if until is not None and remaining is not None:
+        raise AccountError("Choose either an end date or a number of occurrences, not both.")
+    if interval == "Never" and (until is not None or remaining is not None):
+        raise AccountError("Choose a repeat interval before setting an end.")
+    if until is not None and (not due or until < due):
+        raise AccountError("Repeat end date cannot be before the next due date.")
+    return until, remaining
 
 
 def _add_months(day, months, anchor_day=None):
@@ -378,31 +407,125 @@ def _medication_fields(category, dose, frequency, duration):
                  ((dose, "Dose"), (frequency, "Frequency"), (duration, "Duration")))
 
 
+def parse_clock(value):
+    """Accept 08:00, 8 AM, or 8:30 PM; store normalized local wall time."""
+    value = value.strip().upper()
+    for fmt in ("%H:%M", "%I:%M %p", "%I %p", "%I:%M%p", "%I%p"):
+        try:
+            return datetime.strptime(value, fmt).strftime("%H:%M")
+        except ValueError:
+            pass
+    raise AccountError("Enter a time like 08:00 or 8:30 PM.")
+
+
+def parse_dose_times(value):
+    times = sorted(parse_clock(x) for x in value.split(","))
+    if not times or len(times) != len(set(times)):
+        raise AccountError("Enter distinct dose times, separated by commas.")
+    return times
+
+
+def positive_number(value, title, maximum):
+    if isinstance(value, bool) or not str(value).strip().isascii() or not str(value).strip().isdigit():
+        raise AccountError(f"{title} must be a whole number from 1 to {maximum}.")
+    result = int(value)
+    if not 1 <= result <= maximum:
+        raise AccountError(f"{title} must be a whole number from 1 to {maximum}.")
+    return result
+
+
+def _timed_fields(category, rule, due, due_time, dose_times, interval_hours, course_end, limits):
+    if not any(x is not None and x != "" for x in (due_time, dose_times, interval_hours, course_end)):
+        if rule in TIMED_RULES:
+            raise AccountError("A timed schedule requires a dose time.")
+        return (None, None, None, None)
+    if category != "Medication" or not due or not due_time:
+        raise AccountError("A timed medication needs a date and time.")
+    due_time = parse_clock(due_time)
+    if rule == "Every N hours":
+        interval_hours = positive_number(interval_hours, "Hours between doses", 168)
+        if dose_times:
+            raise AccountError("Choose either an hourly interval or fixed times.")
+    elif rule == "Daily at set times":
+        times = parse_dose_times(dose_times or "")
+        if due_time not in times or interval_hours is not None:
+            raise AccountError("The next dose time must be one of the listed times.")
+        dose_times = ",".join(times)
+    elif rule != "Never" or dose_times or interval_hours is not None:
+        raise AccountError("Choose a supported timed medication schedule.")
+    if any(x is not None for x in limits):
+        raise AccountError("Timed medication uses its own treatment end.")
+    if course_end:
+        try:
+            end = datetime.strptime(course_end, "%Y-%m-%d %H:%M")
+            start = datetime.fromisoformat(f"{due} {due_time}")
+        except ValueError as exc:
+            raise AccountError("Invalid treatment end date or time.") from exc
+        if end <= start or rule == "Never":
+            raise AccountError("Treatment must end after the next dose.")
+        course_end = end.strftime("%Y-%m-%d %H:%M")
+    return (due_time, dose_times or None, interval_hours, course_end or None)
+
+
+def next_occurrence(record):
+    """Return the next scheduled date and time, or None at the treatment end."""
+    rule, due = record["repeat_interval"], record["next_due"]
+    if rule == "Never" or record["repeat_remaining"] == 1:
+        return None
+    if not due:
+        raise AccountError("A repeating task needs a due date.")
+    if rule in TIMED_RULES:
+        current = datetime.fromisoformat(f"{due} {record['due_time']}")
+        if rule == "Every N hours":
+            following = current + timedelta(hours=record["interval_hours"])
+        else:
+            times = record["dose_times"].split(",")
+            later = next((t for t in times if t > record["due_time"]), None)
+            next_day = current.date() if later else current.date() + timedelta(days=1)
+            following = datetime.fromisoformat(f"{next_day} {later or times[0]}")
+        if record["course_end"] and following >= datetime.fromisoformat(record["course_end"]):
+            return None
+        return following.date().isoformat(), following.strftime("%H:%M")
+    if record["repeat_until"] == due:
+        return None
+    following = next_recurrence(due, rule, record["recurrence_anchor_day"])
+    if record["repeat_until"] and following > record["repeat_until"]:
+        return None
+    return following, None
+
+
 def add_record(user_id, cat_id, category, task, record_date, next_due=None,
-               notes=None, repeat_interval="Never", *, dose=None, frequency=None, duration=None):
+               notes=None, repeat_interval="Never", *, dose=None, frequency=None, duration=None,
+               repeat_until=None, repeat_remaining=None, due_time=None, dose_times=None,
+               interval_hours=None, course_end=None):
     user_id = _user_id(user_id)
     fields = db._record_fields(cat_id, category, task, record_date, next_due, notes)
     medication = _medication_fields(fields[1], dose, frequency, duration)
     repeat_interval = _repeat_interval(repeat_interval, fields[4])
+    limits = _repeat_limits(repeat_interval, fields[4], repeat_until, repeat_remaining)
+    timed = _timed_fields(fields[1], repeat_interval, fields[4], due_time, dose_times, interval_hours, course_end, limits)
     anchor_day = int(fields[4][-2:]) if repeat_interval != "Never" else None
     with closing(db.get_connection()) as conn:
         with conn:
             _owned_cat(conn, user_id, fields[0])
             return conn.execute(
                 "INSERT INTO care_record (cat_id, category, task, record_date, next_due, "
-                "notes, repeat_interval, recurrence_anchor_day, dose, frequency, duration) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (*fields, repeat_interval, anchor_day, *medication)
+                "notes, repeat_interval, recurrence_anchor_day, dose, frequency, duration, repeat_until, repeat_remaining, due_time, dose_times, interval_hours, course_end) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*fields, repeat_interval, anchor_day, *medication, *limits, *timed)
             ).lastrowid
 
 
 def update_record(user_id, record_id, cat_id, category, task,
                   record_date, next_due=None, notes=None, repeat_interval="Never", *,
-                  dose=None, frequency=None, duration=None):
+                  dose=None, frequency=None, duration=None, repeat_until=None, repeat_remaining=None, due_time=None, dose_times=None,
+               interval_hours=None, course_end=None):
     user_id, record_id = _user_id(user_id), _positive_id(record_id, "record ID")
     fields = db._record_fields(cat_id, category, task, record_date, next_due, notes)
     medication = _medication_fields(fields[1], dose, frequency, duration)
     repeat_interval = _repeat_interval(repeat_interval, fields[4])
+    limits = _repeat_limits(repeat_interval, fields[4], repeat_until, repeat_remaining)
+    timed = _timed_fields(fields[1], repeat_interval, fields[4], due_time, dose_times, interval_hours, course_end, limits)
     with closing(db.get_connection()) as conn:
         with conn:
             _owned_cat(conn, user_id, fields[0])
@@ -422,16 +545,17 @@ def update_record(user_id, record_id, cat_id, category, task,
             updated = conn.execute("""
                 UPDATE care_record SET cat_id = ?, category = ?, task = ?,
                     record_date = ?, next_due = ?, notes = ?, repeat_interval = ?,
-                    recurrence_anchor_day = ?, dose = ?, frequency = ?, duration = ?
+                    recurrence_anchor_day = ?, dose = ?, frequency = ?, duration = ?,
+                    repeat_until = ?, repeat_remaining = ?, due_time = ?, dose_times = ?, interval_hours = ?, course_end = ?
                 WHERE record_id = ? AND cat_id IN
                       (SELECT cat_id FROM cat WHERE owner_id = ?)
-            """, (*fields, repeat_interval, anchor_day, *medication, record_id, user_id)).rowcount
+            """, (*fields, repeat_interval, anchor_day, *medication, *limits, *timed, record_id, user_id)).rowcount
             if not updated:
                 raise OwnershipError("Care record not found in your account.")
     return record_id
 
 
-def toggle_record_status(user_id, record_id):
+def toggle_record_status(user_id, record_id, *, target=None):
     """Complete/reopen a task; completing a repeat creates one next occurrence.
 
     Keep each completion as history. If reopening, remove the generated child
@@ -441,32 +565,42 @@ def toggle_record_status(user_id, record_id):
     user_id, record_id = _user_id(user_id), _positive_id(record_id, "record ID")
     with closing(db.get_connection()) as conn:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             record = conn.execute("""
                 SELECT r.* FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
                 WHERE r.record_id = ? AND c.owner_id = ?
             """, (record_id, user_id)).fetchone()
             if record is None:
                 raise OwnershipError("Care record not found in your account.")
+            if target is not None and target not in ("Open", "Completed"):
+                raise AccountError("Invalid task status.")
+            if target == record["status"]:
+                return None  # Explicit complete/reopen actions are idempotent.
             if record["status"] == "Open":
                 conn.execute("UPDATE care_record SET status = 'Completed', completed_at = CURRENT_TIMESTAMP "
                              "WHERE record_id = ?", (record_id,))
-                if record["repeat_interval"] != "Never":
-                    if not record["next_due"]:
-                        raise AccountError("A repeating task needs a due date.")
-                    next_due = next_recurrence(record["next_due"],
-                                               record["repeat_interval"],
-                                               record["recurrence_anchor_day"])
-                    # The next record's date is the occurrence's scheduled day.
+                try:
+                    following = next_occurrence(record)
+                except (ValueError, OverflowError) as exc:
+                    raise AccountError("The next scheduled date is outside the supported range.") from exc
+                if following is not None:
+                    next_due, next_time = following
+                    remaining = record["repeat_remaining"]
                     conn.execute("""
                         INSERT INTO care_record
                             (cat_id, category, task, record_date, next_due, notes,
-                             repeat_interval, recurrence_parent_id, recurrence_anchor_day, dose, frequency, duration)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             repeat_interval, recurrence_parent_id, recurrence_anchor_day,
+                             dose, frequency, duration, repeat_until, repeat_remaining,
+                             due_time, dose_times, interval_hours, course_end)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (record["cat_id"], record["category"], record["task"],
                           next_due, next_due, record["notes"],
                           record["repeat_interval"], record_id,
                           record["recurrence_anchor_day"], record["dose"],
-                          record["frequency"], record["duration"]))
+                          record["frequency"], record["duration"], record["repeat_until"],
+                          remaining - 1 if remaining is not None else None,
+                          next_time, record["dose_times"], record["interval_hours"], record["course_end"]))
+                    return next_due + (f" {next_time}" if next_time else "")
             else:
                 child = conn.execute("SELECT * FROM care_record "
                                      "WHERE recurrence_parent_id = ?",
@@ -477,18 +611,22 @@ def toggle_record_status(user_id, record_id):
                                               (child["record_id"],)).fetchone()
                     if record["repeat_interval"] == "Never" or not record["next_due"]:
                         raise AccountError("This task has a scheduled successor; edit that task instead.")
-                    expected_due = next_recurrence(record["next_due"],
-                                                   record["repeat_interval"],
-                                                   record["recurrence_anchor_day"])
+                    expected = next_occurrence(record)
+                    expected_due, expected_time = expected or (None, None)
                     unchanged = (child["status"] == "Open" and grandchild is None
                                  and child["cat_id"] == record["cat_id"]
                                  and child["category"] == record["category"]
                                  and child["task"] == record["task"]
                                  and child["record_date"] == expected_due
                                  and child["next_due"] == expected_due
+                                 and child["due_time"] == expected_time
+                                 and all(child[k] == record[k] for k in ("dose_times", "interval_hours", "course_end"))
                                  and child["notes"] == record["notes"]
                                  and all(child[k] == record[k] for k in ("dose", "frequency", "duration"))
                                  and child["repeat_interval"] == record["repeat_interval"]
+                                 and child["repeat_until"] == record["repeat_until"]
+                                 and child["repeat_remaining"] == (record["repeat_remaining"] - 1
+                                     if record["repeat_remaining"] is not None else None)
                                  and child["recurrence_anchor_day"] == record["recurrence_anchor_day"])
                     if not unchanged:
                         raise AccountError(
@@ -535,10 +673,10 @@ def due_records(user_id):
     with closing(db.get_connection()) as conn:
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at, r.repeat_until, r.repeat_remaining, r.due_time, r.dose_times, r.interval_hours, r.course_end
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ? AND r.status = 'Open' AND r.next_due <= ?
-            ORDER BY r.next_due, r.record_id
+            ORDER BY r.next_due, COALESCE(r.due_time, ''), r.record_id
         """, (user_id, date.today().isoformat())).fetchall()
 
 def records_on_date(user_id, day):
@@ -547,7 +685,7 @@ def records_on_date(user_id, day):
     with closing(db.get_connection()) as conn:
         return conn.execute("""
             SELECT r.record_id, r.cat_id, c.name AS cat_name, r.category,
-                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at
+                   r.task, r.record_date, r.next_due, r.notes, r.status, r.repeat_interval, r.dose, r.frequency, r.duration, r.completed_at, r.repeat_until, r.repeat_remaining, r.due_time, r.dose_times, r.interval_hours, r.course_end
             FROM care_record r JOIN cat c ON c.cat_id = r.cat_id
             WHERE c.owner_id = ?
               AND COALESCE(NULLIF(r.next_due, ''), r.record_date) = ?
@@ -592,7 +730,7 @@ def _check_export_destination(destination):
 def export_records_csv(user_id, destination):
     destination = _check_export_destination(destination)
     fields = ("cat_name", "category", "task", "record_date", "next_due",
-              "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at")
+              "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at", "repeat_until", "repeat_remaining", "due_time", "dose_times", "interval_hours", "course_end")
     rows = list_records(user_id)
     with open(destination, "w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -611,7 +749,7 @@ def export_account_json(user_id, destination):
         "cats": [{"name": c["name"], "species": c["species"], "breed": c["breed"],
                   "birthday": c["birthday"], "notes": c["notes"],
                   "records": [{key: r[key] for key in
-                               ("category", "task", "record_date", "next_due", "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at")}
+                               ("category", "task", "record_date", "next_due", "notes", "status", "repeat_interval", "dose", "frequency", "duration", "completed_at", "repeat_until", "repeat_remaining", "due_time", "dose_times", "interval_hours", "course_end")}
                               for r in list_records(user_id, c["cat_id"])]}
                  for c in cats],
     }
@@ -665,18 +803,18 @@ RED = "#ba4055"
 GREEN = "#1d806c"
 ERRORS = (store.AccountError, db.ValidationError, sqlite3.Error)
 
-TASK_IDEAS = {
-    "Feeding": ("Morning feeding", "Evening feeding", "Refill water", "Food portion check"),
-    "Medication": ("Give medication", "Flea prevention", "Deworming"),
-    "Vaccination": ("Schedule vaccination", "Vaccination appointment"),
-    "Vet Visit": ("Schedule vet appointment", "Annual wellness exam"),
-    "Grooming": ("Brush coat", "Trim nails", "Bath"),
-    "Weight": ("Weigh pet", "Record weight"),
-    "Other": ("Clean litter box", "Playtime", "Other care task"),
+TASK_FORM_DETAILS = {
+    "Feeding": ("Add Feeding", "Feeding name *", "Example: Morning wet food"),
+    "Medication": ("Add Medication", "Medication name *", "Example: Give Pimobendan"),
+    "Vaccination": ("Add Vaccination", "Vaccination name *", "Example: Rabies booster"),
+    "Vet Visit": ("Add Vet Visit", "Visit name *", "Example: Annual checkup"),
+    "Grooming": ("Add Grooming", "Grooming task name *", "Example: Trim nails"),
+    "Weight": ("Add Weight Task", "Weight task name *", "Example: Weekly weigh-in"),
+    "Other": ("Add Other Task", "Task name *", "Example: Clean litter box"),
 }
 
 
-def task_attention_status(record, today=None):
+def task_attention_status(record, today=None, now_time=None):
     """User-facing status for a task; a completed task never counts as due."""
     today = today or date.today().isoformat()
     if record["status"] == "Completed":
@@ -687,6 +825,9 @@ def task_attention_status(record, today=None):
     if due < today:
         return "Overdue"
     if due == today:
+        timed = record["due_time"] if "due_time" in record.keys() else None
+        if timed and timed > (now_time or datetime.now().strftime("%H:%M")):
+            return "Upcoming"
         return "Due today"
     return "Upcoming"
 
@@ -708,14 +849,33 @@ def task_priority_key(record, today=None):
         # For open records, earlier due dates come first within each group.
         date_key = (date.fromisoformat(record["next_due"]).toordinal()
                     if record["next_due"] else 0)
-    return (rank, date_key, record["task"].casefold(), record["record_id"])
+    clock = (record["due_time"] or "") if "due_time" in record.keys() else ""
+    return (rank, date_key, clock, record["task"].casefold(), record["record_id"])
+
+
+def display_due(record):
+    due = record["next_due"] or ""
+    clock = record["due_time"] if "due_time" in record.keys() else None
+    return f"{due} {clock}" if clock else due
+
+
+def repeat_description(record):
+    rule = record["repeat_interval"]
+    if rule in TIMED_RULES:
+        frequency = record["frequency"] or rule
+        return f"{frequency} • ends {record['course_end']}" if record["course_end"] else f"{frequency} • ongoing"
+    if record["repeat_until"]:
+        return f"{rule} • until {record['repeat_until']}"
+    if record["repeat_remaining"] is not None:
+        return f"{rule} • {record['repeat_remaining']} left" if record["status"] == "Open" else f"{rule} • completed"
+    return rule
 
 
 def matches_status_filter(record, choice, today=None):
     """Match the filter chosen in a cat's task tab."""
-    if choice in ("All", "All open"):
+    if choice == "All":
         return True
-    if choice == "Open":
+    if choice in ("Open", "All open"):
         return record["status"] == "Open"
     return task_attention_status(record, today) == choice
 
@@ -784,6 +944,8 @@ def button(parent, label, command, *, color=BLUE, text_color=WHITE, width=None):
         command()
         return "break"
 
+    control._caption = label
+    control.invoke = activate
     control.bind("<Button-1>", activate)
     control.bind("<Return>", activate)
     control.bind("<space>", activate)
@@ -792,6 +954,12 @@ def button(parent, label, command, *, color=BLUE, text_color=WHITE, width=None):
     control.bind("<FocusIn>", lambda event: control.itemconfigure(focus_outline, state="normal"))
     control.bind("<FocusOut>", lambda event: control.itemconfigure(focus_outline, state="hidden"))
     return control
+
+
+def task_action_style(action):
+    return {"complete": {"color": GREEN}, "reopen": {"color": PALE_BLUE, "text_color": BLUE},
+            "edit": {"color": PALE_BLUE, "text_color": BLUE}, "cat": {"color": BLUE},
+            "delete": {"color": "#f8e2e6", "text_color": RED}}[action]
 
 
 def label(parent, text, *, size=10, bold=False, fg=TEXT, bg=WHITE, **kwargs):
@@ -978,10 +1146,30 @@ class PetCareApp:
         style.configure("Treeview.Heading", font=("Arial", 10, "bold"),
                         background=PALE_BLUE, foreground=TEXT, padding=6)
         style.configure("TCombobox", padding=5)
-        print("PetCare version: 4.0 (local reminders)", flush=True)
+        print("PetCare version: 4.4 (local reminders)", flush=True)
         print("Running Python:", sys.version.split()[0], sys.executable, flush=True)
         print("Running Tcl/Tk:", self.root.tk.call("info", "patchlevel"), flush=True)
         self.show_auth()
+        self._clock_minute = None
+        self.root.after(30000, self.refresh_clock)
+
+    def refresh_clock(self):
+        try:
+            minute = datetime.now().strftime("%Y-%m-%d %H:%M")
+            if self.user is not None and minute != self._clock_minute:
+                self._clock_minute = minute
+                trees = [self.all_tree, self.med_tree, self.due_tree]
+                trees += [t for w in self.cat_windows.values() if w.top.winfo_exists() for t in w.trees.values()]
+                trees += [w.tree for w in self.day_windows.values() if w.top.winfo_exists()]
+                if self.daily_window and self.daily_window.top.winfo_exists():
+                    trees.append(self.daily_window.tree)
+                selections = [(t, t.selection()) for t in trees]
+                self.refresh_views()
+                for tree, selection in selections:
+                    if tree.winfo_exists():
+                        tree.selection_set([item for item in selection if tree.exists(item)])
+        finally:
+            self.root.after(30000, self.refresh_clock)
 
     @property
     def uid(self):
@@ -1164,6 +1352,8 @@ class PetCareApp:
         view_menu = tk.Menu(menu, tearoff=False)
         view_menu.add_command(label="Dashboard", command=self.show_dashboard_tab)
         view_menu.add_command(label="Cat profiles", command=self.show_profiles_tab)
+        view_menu.add_command(label="All tasks", command=self.show_all_tasks)
+        view_menu.add_command(label="Completed tasks", command=lambda: self.show_all_tasks("Completed"))
         view_menu.add_separator()
         view_menu.add_command(label="Open calendar...", command=self.open_calendar)
         view_menu.add_command(label="Open daily task list", command=self.open_daily_tasks)
@@ -1186,12 +1376,19 @@ class PetCareApp:
     def show_profiles_tab(self):
         self.notebook.select(self.profiles_tab)
 
+    def show_all_tasks(self, status="Open"):
+        self.all_status_filter.set(status)
+        self.all_category_filter.set("All categories")
+        self.notebook.select(self.all_tasks_tab)
+        self.refresh_views()
+
     def show_home(self):
         """Dashboard and searchable cat profiles occupy separate main-window tabs.
 
         The task calendar is *not* embedded here. It has its own popup window.
         """
         base = self.new_shell()
+        self.task_feedback = tk.StringVar(master=self.root, value="Select a task, then choose Mark complete.")
         header = tk.Frame(base, bg=BLUE)
         header.pack(fill="x")
         header_inner = tk.Frame(header, bg=BLUE)
@@ -1215,25 +1412,39 @@ class PetCareApp:
         self.profiles_tab = tk.Frame(self.notebook.content, bg=BG)
         self.notebook.add(self.dashboard_tab, text="Dashboard / Tasks")
         self.notebook.add(self.profiles_tab, text="Cat Profiles / Search")
+        self.all_tasks_tab = tk.Frame(self.notebook.content, bg=BG)
+        self.notebook.add(self.all_tasks_tab, text="All Tasks")
+        self.build_all_tasks_tab()
         self.medications_tab = medications = tk.Frame(self.notebook.content, bg=BG)
         self.notebook.add(medications, text="Medications")
         bar = tk.Frame(medications, bg=BG)
         bar.pack(fill="x", pady=12)
-        label(bar, "All medications", bold=True, size=18, bg=BG).pack(side="left")
+        label(bar, "Medications", bold=True, size=18, bg=BG).pack(side="left")
         button(bar, "+ Add Medication", lambda: self.quick_task(category="Medication"),
                color=GREEN).pack(side="right")
-        label(medications, "All cats • open and completed medications • select a row to manage it",
-              bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 8))
+        med_filters = tk.Frame(medications, bg=BG)
+        med_filters.pack(fill="x", pady=(0, 8))
+        label(med_filters, "All cats • completed medication history is available under Show",
+              bg=BG, fg=MUTED).pack(side="left")
+        self.med_status_filter = ttk.Combobox(med_filters, state="readonly", width=14,
+                                              values=("Open", "Completed", "All"))
+        self.med_status_filter.set("Open")
+        self.med_status_filter.pack(side="right")
+        label(med_filters, "Show:", bg=BG).pack(side="right", padx=6)
+        self.med_status_filter.bind("<<ComboboxSelected>>", lambda event: self.refresh_views())
         frame, self.med_tree = make_tree(medications,
             (("pet", "Cat"), ("name", "Medication"), ("dose", "Dose"),
-             ("frequency", "Frequency"), ("duration", "Duration"), ("due", "Next due"),
-             ("status", "Status"), ("completed", "Completed (UTC)")),
-            (100, 150, 100, 110, 110, 100, 100, 145))
+             ("frequency", "Frequency"), ("duration", "Duration"), ("due", "Next dose"),
+             ("status", "Status"), ("repeat", "Repeat / end"), ("completed", "Completed (UTC)")),
+            (100, 150, 100, 140, 110, 155, 100, 250, 145))
         frame.pack(fill="both", expand=True)
         actions = tk.Frame(medications, bg=BG)
         actions.pack(fill="x", pady=10)
-        for caption, action in (("Edit", "edit"), ("Complete / reopen", "toggle"), ("Delete", "delete")):
-            button(actions, caption, lambda a=action: self.manage_medication(a)).pack(side="left", padx=(0, 8))
+        for caption, action in (("Edit", "edit"), ("Mark complete", "complete"),
+                                ("Reopen", "reopen"), ("Delete", "delete")):
+            button(actions, caption, lambda a=action: self.manage_medication(a), **task_action_style(action)).pack(side="left", padx=(0, 8))
+        label(medications, "", textvariable=self.task_feedback, bg=BG, fg=GREEN,
+              wraplength=740, justify="left").pack(anchor="w", pady=(0, 5))
         self.med_tree.bind("<Double-1>", lambda event: self.manage_medication("edit"))
 
         # Dashboard: summary counters plus overdue/today tasks only.
@@ -1244,13 +1455,15 @@ class PetCareApp:
                color=BLUE).pack(side="right")
         button(dash_top, "+ Quick task", self.quick_task, color=GREEN).pack(
             side="right", padx=9)
+        button(dash_top, "All tasks", self.show_all_tasks, color=PALE_BLUE,
+               text_color=BLUE).pack(side="right")
 
         stats_frame = tk.Frame(self.dashboard_tab, bg=BG)
         stats_frame.pack(fill="x", pady=(0, 14))
         self.stats_widgets = {}
         for col, (key, title) in enumerate((("cats", "CAT PROFILES"),
                                             ("records", "CARE RECORDS"),
-                                            ("due", "DUE / OVERDUE"))):
+                                            ("due", "TODAY / OVERDUE"))):
             stats_frame.columnconfigure(col, weight=1, uniform="stats")
             tile = tk.Frame(stats_frame, bg=PALE_BLUE, highlightbackground=BORDER,
                             highlightthickness=1)
@@ -1270,17 +1483,18 @@ class PetCareApp:
               size=14, bg=BG).pack(side="left")
         button(attention_bar, "Refresh", self.refresh_views,
                color=PALE_BLUE, text_color=BLUE).pack(side="right")
-        button(attention_bar, "Mark selected complete", self.complete_due_selected,
-               color=GREEN).pack(side="right", padx=(0, 8))
+        button(attention_bar, "Mark complete", self.complete_due_selected, color=GREEN).pack(side="right", padx=(0, 8))
         button(attention_bar, "Open daily task list", self.open_daily_tasks,
                color=BLUE, text_color=WHITE).pack(side="right", padx=(0, 8))
+        label(attention, "", textvariable=self.task_feedback, bg=BG, fg=GREEN,
+              wraplength=740, justify="left").pack(anchor="w", pady=(0, 5))
         self.due_summary = label(attention, "", bg=BG, fg=MUTED)
         self.due_summary.pack(anchor="w", pady=(0, 6))
         frame, self.due_tree = make_tree(
             attention,
             (("cat", "Cat"), ("task", "Task"), ("category", "Category"),
              ("due", "Due"), ("status", "Status")),
-            (140, 260, 140, 110, 110),
+            (140, 260, 140, 155, 110),
         )
         frame.pack(fill="both", expand=True)
         self.due_tree.bind("<Double-1>", self.open_due_selected)
@@ -1326,6 +1540,112 @@ class PetCareApp:
         self.install_menu()
         self.refresh_views()
 
+    def build_all_tasks_tab(self):
+        """One account-wide task workspace, including future and undated tasks."""
+        page = self.all_tasks_tab
+        header = tk.Frame(page, bg=BG)
+        header.pack(fill="x", pady=(12, 8))
+        label(header, "All care tasks", size=20, bold=True, bg=BG).pack(side="left")
+        button(header, "+ Add task", self.add_all_task, color=GREEN).pack(side="right")
+        filters = tk.Frame(page, bg=BG)
+        filters.pack(fill="x", pady=(0, 8))
+        label(filters, "Show:", bg=BG).pack(side="left")
+        self.all_status_filter = ttk.Combobox(filters, state="readonly", width=15,
+            values=("Open", "Completed", "All", "Overdue", "Due today", "Upcoming", "No due date"))
+        self.all_status_filter.set("Open")
+        self.all_status_filter.pack(side="left", padx=(6, 14))
+        label(filters, "Category:", bg=BG).pack(side="left")
+        self.all_category_filter = ttk.Combobox(filters, state="readonly", width=17,
+            values=("All categories", *db.CATEGORIES))
+        self.all_category_filter.set("All categories")
+        self.all_category_filter.pack(side="left", padx=6)
+        for control in (self.all_status_filter, self.all_category_filter):
+            control.bind("<<ComboboxSelected>>", lambda event: self.refresh_views())
+        button(filters, "Completed tasks", lambda: self.show_all_tasks("Completed"), color=PALE_BLUE, text_color=BLUE).pack(side="right")
+        button(filters, "Open tasks", self.show_all_tasks, color=PALE_BLUE, text_color=BLUE).pack(side="right", padx=5)
+        self.all_summary = label(page, "", bg=BG, fg=MUTED)
+        self.all_summary.pack(anchor="w", pady=(0, 6))
+        frame, self.all_tree = make_tree(page,
+            (("cat", "Cat"), ("task", "Task"), ("category", "Category"),
+             ("due", "Due date"), ("repeat", "Repeat / end"), ("status", "Status"),
+             ("completed", "Completed (UTC)")), (110, 210, 115, 155, 230, 100, 145))
+        frame.pack(fill="both", expand=True)
+        actions = tk.Frame(page, bg=BG)
+        actions.pack(fill="x", pady=10)
+        for caption, action in (("Edit selected", "edit"), ("Mark complete", "complete"),
+                                ("Reopen", "reopen"), ("Open cat", "cat"), ("Delete", "delete")):
+            button(actions, caption, lambda a=action: self.manage_all_task(a), **task_action_style(action)).pack(side="left", padx=(0, 8))
+        label(page, "", textvariable=self.task_feedback, bg=BG, fg=GREEN,
+              wraplength=740, justify="left").pack(anchor="w", pady=(0, 5))
+        self.all_tree.bind("<Double-1>", lambda event: self.manage_all_task("edit"))
+        label(page, "Completing a task moves it to history. Repeating tasks schedule the next due date.",
+              bg=BG, fg=MUTED, size=9).pack(anchor="w", pady=(0, 5))
+
+    def add_all_task(self):
+        category = self.all_category_filter.get()
+        self.quick_task(category=None if category == "All categories" else category)
+
+    def refresh_all_tasks(self, records):
+        category = self.all_category_filter.get()
+        choice = self.all_status_filter.get()
+        rows = [r for r in records if category == "All categories" or r["category"] == category]
+        opened = sum(r["status"] == "Open" for r in rows)
+        visible = [r for r in rows if matches_status_filter(r, choice)]
+        self.all_summary.configure(text=f"{opened} open • {len(rows)-opened} completed • {len(visible)} shown")
+        self.all_tree.delete(*self.all_tree.get_children())
+        tags = {"Overdue": "overdue", "Due today": "today", "Upcoming": "upcoming",
+                "No due date": "no_due", "Completed": "done"}
+        for record in sorted(visible, key=task_priority_key):
+            status = task_attention_status(record)
+            self.all_tree.insert("", "end", iid=str(record["record_id"]),
+                values=(record["cat_name"], record["task"], record["category"],
+                        display_due(record), repeat_description(record), status,
+                        record["completed_at"] or ""), tags=(tags[status],))
+
+    def change_task_status(self, record_id, action="toggle"):
+        """One path for all completion buttons, with visible feedback in every task view."""
+        record = store.get_record(self.uid, record_id)
+        target = ("Completed" if action == "complete" else "Open" if action == "reopen"
+                  else "Completed" if record["status"] == "Open" else "Open")
+        if record["status"] == target:
+            self.task_feedback.set("Already completed. Use Reopen to restore it." if target == "Completed"
+                                   else "This task is already open.")
+            return
+        next_due = store.toggle_record_status(self.uid, record_id, target=target)
+        if target == "Open":
+            feedback = f"Reopened: {record['task']}. Back in Open tasks."
+        elif next_due:
+            feedback = f"Completed: {record['task']}. Next {'dose' if record['category'] == 'Medication' else 'occurrence'}: {next_due}."
+        elif record["repeat_interval"] != "Never":
+            feedback = f"Completed: {record['task']}. Recurring schedule finished."
+        else:
+            feedback = f"Completed: {record['task']}. Moved to completed history."
+        self.refresh_views()
+        self.task_feedback.set(feedback)
+
+    def manage_all_task(self, action):
+        selection = self.all_tree.selection()
+        if not selection:
+            messagebox.showinfo("Select a task", "Select a task first.", parent=self.root)
+            return
+        record_id = int(selection[0])
+        try:
+            if action == "edit":
+                TaskDialog(self, record_id=record_id)
+                return
+            if action == "cat":
+                self.open_cat(store.get_record(self.uid, record_id)["cat_id"])
+                return
+            if action in ("toggle", "complete", "reopen"):
+                self.change_task_status(record_id, action)
+                return
+            elif action == "delete" and messagebox.askyesno(
+                    "Delete task", "Permanently delete this task?", parent=self.root, icon="warning"):
+                store.delete_record(self.uid, record_id)
+            self.refresh_views()
+        except (ValueError, OverflowError, *ERRORS) as exc:
+            messagebox.showerror("Care task", str(exc), parent=self.root)
+
     def manage_medication(self, action):
         selected = self.med_tree.selection()
         if not selected:
@@ -1336,13 +1656,14 @@ class PetCareApp:
             if action == "edit":
                 TaskDialog(self, record_id=record_id)
                 return
-            if action == "toggle":
-                store.toggle_record_status(self.uid, record_id)
-            elif messagebox.askyesno("Delete medication", "Permanently delete this medication?",
+            if action in ("toggle", "complete", "reopen"):
+                self.change_task_status(record_id, action)
+                return
+            elif action == "delete" and messagebox.askyesno("Delete medication", "Permanently delete this medication?",
                                      parent=self.root, icon="warning"):
                 store.delete_record(self.uid, record_id)
             self.refresh_views()
-        except (ValueError, *ERRORS) as exc:
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Medication", str(exc), parent=self.root)
 
     def clear_cat_search(self):
@@ -1355,16 +1676,21 @@ class PetCareApp:
             cats = store.list_cats(self.uid)
             stats = store.dashboard_stats(self.uid)
             due = store.due_records(self.uid)
-            medications = store.list_medications(self.uid)
+            records = store.list_records(self.uid)
+            medications = [r for r in records if r["category"] == "Medication"]
         except ERRORS as exc:
             messagebox.showerror("Couldn't load your pets", str(exc), parent=self.root)
             return
+        self.refresh_all_tasks(records)
         self.med_tree.delete(*self.med_tree.get_children())
         for record in sorted(medications, key=task_priority_key):
+            if not matches_status_filter(record, self.med_status_filter.get()):
+                continue
             self.med_tree.insert("", "end", iid=str(record["record_id"]), values=(
                 record["cat_name"], record["task"], record["dose"] or "Not set",
                 record["frequency"] or "Not set", record["duration"] or "Not set",
-                record["next_due"] or "", task_attention_status(record), record["completed_at"] or ""))
+                display_due(record), task_attention_status(record), repeat_description(record),
+                record["completed_at"] or ""), tags=("done",) if record["status"] == "Completed" else ())
         for key, value in stats.items():
             self.stats_widgets[key].configure(text=str(value))
         for child in self.cards_frame.winfo_children():
@@ -1392,7 +1718,7 @@ class PetCareApp:
             if cat["birthday"]:
                 subtitle += f"  •  Born {cat['birthday']}"
             label(info, subtitle, fg=MUTED).pack(anchor="w", pady=2)
-            count = f"{cat['open_count']} open task(s)  •  {cat['due_count']} due/overdue"
+            count = f"{cat['open_count']} open task(s)  •  {cat['due_count']} today/overdue"
             label(info, count, fg=RED if cat["due_count"] else MUTED).pack(anchor="w")
             actions = tk.Frame(row, bg=WHITE)
             actions.pack(side="right", padx=14, pady=12)
@@ -1407,7 +1733,7 @@ class PetCareApp:
         overdue_count = sum(r["next_due"] < today for r in due)
         today_count = len(due) - overdue_count
         self.due_summary.configure(
-            text=f"{today_count} due today  •  {overdue_count} overdue  •  "
+            text=f"{today_count} scheduled today  •  {overdue_count} overdue  •  "
                  "All cats in your account")
         self.due_hint.configure(text=(
             "Double-click a task to open its pet, or select it and mark complete."
@@ -1416,9 +1742,9 @@ class PetCareApp:
             status = task_attention_status(record, today)
             self.due_tree.insert("", "end", iid=str(record["record_id"]),
                                  values=(record["cat_name"], record["task"],
-                                         record["category"], record["next_due"],
+                                         record["category"], display_due(record),
                                          status),
-                                 tags=("overdue",) if status == "Overdue" else ("today",))
+                                 tags=({"Overdue": "overdue", "Due today": "today", "Upcoming": "upcoming"}[status],))
         if self.daily_window is not None:
             if self.daily_window.top.winfo_exists():
                 self.daily_window.refresh()
@@ -1502,13 +1828,10 @@ class PetCareApp:
             return
         try:
             record_id = int(selection[0])
-            record = store.get_record(self.uid, record_id)
-            if record["status"] == "Open":
-                store.toggle_record_status(self.uid, record_id)
-        except ERRORS as exc:
+            self.change_task_status(record_id, "complete")
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Couldn't complete task", str(exc), parent=self.root)
             return
-        self.refresh_views()
 
     def open_cat(self, cat_id):
         if cat_id in self.cat_windows and self.cat_windows[cat_id].top.winfo_exists():
@@ -1654,7 +1977,7 @@ class DailyTaskWindow:
             self.top,
             (("cat", "Cat"), ("task", "Task"), ("category", "Category"),
              ("due", "Due date"), ("status", "Status")),
-            (140, 270, 140, 120, 110),
+            (140, 270, 140, 155, 110),
         )
         table_frame.pack(fill="both", expand=True, padx=22, pady=(0, 8))
         self.tree.bind("<Double-1>", self.open_cat)
@@ -1662,18 +1985,18 @@ class DailyTaskWindow:
 
         self.hint = label(self.top, "", bg=BG, fg=MUTED, size=9)
         self.hint.pack(anchor="w", padx=27, pady=(0, 8))
+        label(self.top, "", textvariable=app.task_feedback, bg=BG, fg=GREEN,
+              wraplength=620, justify="left").pack(anchor="w", padx=27, pady=(0, 5))
 
         actions = tk.Frame(self.top, bg=BG)
         actions.pack(fill="x", padx=22, pady=(0, 18))
-        button(actions, "Mark selected complete", self.complete_selected,
-               color=GREEN).pack(side="left")
+        button(actions, "Mark complete", self.complete_selected, color=GREEN).pack(side="left")
         button(actions, "Open selected pet", self.open_cat).pack(
             side="left", padx=8)
         button(actions, "Refresh", self.refresh,
                color=PALE_BLUE, text_color=BLUE_DARK).pack(side="left")
         # Native ttk for pale/gray buttons to avoid macOS text streaks.
-        ttk.Button(actions, text="Close", command=self.close,
-                   style="HeaderAction.TButton").pack(side="right")
+        button(actions, "Close", self.close, color=PALE_BLUE, text_color=BLUE).pack(side="right")
         self.refresh()
         # Raise this modeless checklist over the home window on macOS.
         self.top.after_idle(self.top.lift)
@@ -1691,7 +2014,7 @@ class DailyTaskWindow:
         self.tree.delete(*self.tree.get_children())
         today = date.today().isoformat()
         overdue = sum(record["next_due"] < today for record in due)
-        self.summary.configure(text=f"{len(due) - overdue} due today  •  "
+        self.summary.configure(text=f"{len(due) - overdue} scheduled today  •  "
                                     f"{overdue} overdue")
         self.hint.configure(text=(
             "Double-click a task to open its pet, or select a task to mark complete."
@@ -1700,8 +2023,8 @@ class DailyTaskWindow:
             status = task_attention_status(record, today)
             self.tree.insert("", "end", iid=str(record["record_id"]),
                              values=(record["cat_name"], record["task"],
-                                     record["category"], record["next_due"], status),
-                             tags=("overdue",) if status == "Overdue" else ("today",))
+                                     record["category"], display_due(record), status),
+                             tags=({"Overdue": "overdue", "Due today": "today", "Upcoming": "upcoming"}[status],))
         if old_selection and self.tree.exists(old_selection[0]):
             self.tree.selection_set(old_selection[0])
 
@@ -1727,12 +2050,11 @@ class DailyTaskWindow:
         if record is None:
             return
         try:
-            if record["status"] == "Open":
-                store.toggle_record_status(self.app.uid, record["record_id"])
-        except ERRORS as exc:
+            self.app.change_task_status(record["record_id"], "complete")
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Couldn't complete task", str(exc), parent=self.top)
             return
-        self.app.refresh_views()  # Updates BOTH the main dashboard and this window.
+
 
     def add_task(self):
         self.app.quick_task()
@@ -1824,17 +2146,19 @@ class CatWindow:
         self.notebook.pack(fill="both", expand=True, padx=18, pady=(0, 18))
         self.trees = {}
         self.group_keys = {}
+        self.page_groups = {}
         self.status_filters = {}
         for title, categories in self.TAB_GROUPS:
             page = tk.Frame(self.notebook.content, bg=WHITE)
             self.notebook.add(page, text=title)
+            self.page_groups[page] = (title, categories)
             heading_row = tk.Frame(page, bg=WHITE)
             heading_row.pack(fill="x", padx=14, pady=(12, 4))
             label(heading_row, title + " tasks", size=14, bold=True).pack(side="left")
-            options = (("All open", "Overdue", "Due today", "Upcoming", "No due date")
+            options = (("All open", "Completed", "All", "Overdue", "Due today", "Upcoming", "No due date")
                        if categories is None else
-                       ("All", "Open", "Overdue", "Due today", "Upcoming",
-                        "No due date", "Completed"))
+                       ("Open", "Completed", "All", "Overdue", "Due today", "Upcoming",
+                        "No due date"))
             status_filter = ttk.Combobox(heading_row, state="readonly", width=16,
                                          values=options)
             status_filter.set(options[0])
@@ -1850,21 +2174,25 @@ class CatWindow:
                 page,
                 (("task", "Task"), ("category", "Category"),
                  ("record_date", "Recorded"), ("next_due", "Next due"),
-                 ("repeat", "Repeat"), ("status", "Status")),
-                (220, 120, 100, 100, 120, 100),
+                 ("repeat", "Repeat / end"), ("status", "Status")),
+                (220, 120, 100, 100, 230, 100),
             )
             outer.pack(fill="both", expand=True, padx=12, pady=(0, 8))
             row = tk.Frame(page, bg=WHITE)
             row.pack(fill="x", padx=12, pady=(0, 12))
-            button(row, "+ Add Medication" if title == "Medication" else "+ New task",
-                   lambda g=categories: self.add_task(g[0] if isinstance(g, tuple) and len(g) == 1 else None)).pack(side="left")
+            add_caption = ("+ " + TASK_FORM_DETAILS[categories[0]][0]
+                           if isinstance(categories, tuple) and len(categories) == 1
+                           else "+ New task")
+            button(row, add_caption, self.add_task).pack(side="left")
             button(row, "Edit selected", lambda t=tree: self.edit_selected(t),
                    color=PALE_BLUE, text_color=BLUE).pack(side="left", padx=7)
-            button(row, "Complete / reopen", lambda t=tree: self.toggle_selected(t),
-                   color=GREEN).pack(side="left", padx=7)
+            button(row, "Mark complete", lambda t=tree: self.toggle_selected(t, "complete"), **task_action_style("complete")).pack(side="left", padx=4)
+            button(row, "Reopen", lambda t=tree: self.toggle_selected(t, "reopen"), **task_action_style("reopen")).pack(side="left", padx=4)
             button(row, "Delete", lambda t=tree: self.delete_selected(t),
                    color="#f8e2e6", text_color=RED).pack(side="left", padx=7)
             tree.bind("<Double-1>", lambda event, t=tree: self.edit_selected(t))
+            label(page, "", textvariable=app.task_feedback, bg=WHITE, fg=GREEN,
+                  wraplength=680, justify="left").pack(anchor="w", padx=14, pady=(0, 8))
             self.trees[title] = tree
             self.group_keys[title] = categories
 
@@ -1907,8 +2235,8 @@ class CatWindow:
         for title, tree in self.trees.items():
             tree.delete(*tree.get_children())
             group = self.group_keys[title]
-            if group is None:  # To do: only unfinished tasks.
-                selected = [r for r in records if r["status"] == "Open"]
+            if group is None:  # To do defaults to All open; history is optional.
+                selected = list(records)
             elif group == "all":
                 selected = list(records)
             else:
@@ -1916,8 +2244,8 @@ class CatWindow:
             chosen_filter = self.status_filters[title].get()
             selected = [r for r in selected
                         if matches_status_filter(r, chosen_filter, today)]
-            selected.sort(key=vaccination_due_key if title == "Vaccinations" else
-                          lambda r: task_priority_key(r, today))
+            selected.sort(key=(lambda r: (r["status"] == "Completed", *vaccination_due_key(r)))
+                          if title == "Vaccinations" else lambda r: task_priority_key(r, today))
             for record in selected:
                 display_status = task_attention_status(record, today)
                 tag = {"Overdue": "overdue", "Due today": "today",
@@ -1925,8 +2253,8 @@ class CatWindow:
                        "Completed": "done"}[display_status]
                 tree.insert("", "end", iid=str(record["record_id"]),
                             values=(record["task"], record["category"],
-                                    record["record_date"], record["next_due"] or "",
-                                    record["repeat_interval"], display_status),
+                                    record["record_date"], display_due(record),
+                                    repeat_description(record), display_status),
                             tags=(tag,))
 
     def _selected_record(self, tree):
@@ -1938,7 +2266,17 @@ class CatWindow:
         return int(selected[0])
 
     def add_task(self, category=None):
-        TaskDialog(self.app, cat_id=self.cat_id, parent=self.top, category=category)
+        # Both the header and the in-tab add button follow the selected tab.
+        title, group = self.page_groups.get(self.notebook.select(), (None, None))
+        if category is not None:
+            TaskDialog(self.app, cat_id=self.cat_id, parent=self.top, category=category)
+        elif isinstance(group, tuple) and len(group) == 1:
+            TaskDialog(self.app, cat_id=self.cat_id, parent=self.top, category=group[0])
+        elif isinstance(group, tuple):
+            TaskDialog(self.app, cat_id=self.cat_id, parent=self.top,
+                       category_options=group, group_title=title)
+        else:
+            TaskDialog(self.app, cat_id=self.cat_id, parent=self.top)
 
     def edit_selected(self, tree):
         record_id = self._selected_record(tree)
@@ -1946,16 +2284,15 @@ class CatWindow:
             TaskDialog(self.app, cat_id=self.cat_id,
                        record_id=record_id, parent=self.top)
 
-    def toggle_selected(self, tree):
+    def toggle_selected(self, tree, action="toggle"):
         record_id = self._selected_record(tree)
         if record_id is None:
             return
         try:
-            store.toggle_record_status(self.app.uid, record_id)
-        except ERRORS as exc:
+            self.app.change_task_status(record_id, action)
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Could not change task", str(exc), parent=self.top)
             return
-        self.app.refresh_views()
 
     def delete_selected(self, tree):
         record_id = self._selected_record(tree)
@@ -2239,21 +2576,32 @@ class DayTasksWindow:
         header.pack(fill="x", padx=18, pady=(16, 8))
         label(header, day.strftime("%A, %B %d, %Y").replace(" 0", " "),
               size=17, bold=True).pack(side="left", padx=14, pady=12)
-        self.summary = label(self.top, "", bg=BG, fg=MUTED)
-        self.summary.pack(anchor="w", padx=28, pady=(2, 8))
+        filters = tk.Frame(self.top, bg=BG)
+        filters.pack(fill="x", padx=28, pady=(2, 8))
+        self.summary = label(filters, "", bg=BG, fg=MUTED)
+        self.summary.pack(side="left")
+        self.status_filter = ttk.Combobox(filters, state="readonly", width=14,
+                                         values=("Open", "Completed", "All"))
+        self.status_filter.set("Open")
+        self.status_filter.pack(side="right")
+        label(filters, "Show:", bg=BG).pack(side="right", padx=6)
+        self.status_filter.bind("<<ComboboxSelected>>", lambda event: self.refresh())
 
         table, self.tree = make_tree(
             self.top,
             (("cat", "Cat"), ("task", "Task"), ("category", "Category"),
-             ("recorded", "Recorded"), ("status", "Status")),
-            (140, 260, 130, 110, 110),
+             ("recorded", "Scheduled"), ("status", "Status")),
+            (140, 260, 130, 155, 110),
         )
         table.pack(fill="both", expand=True, padx=22, pady=(0, 8))
         self.tree.bind("<Double-1>", self.open_cat)
+        label(self.top, "", textvariable=app.task_feedback, bg=BG, fg=GREEN,
+              wraplength=590, justify="left").pack(anchor="w", padx=22, pady=(0, 5))
 
         actions = tk.Frame(self.top, bg=BG)
         actions.pack(fill="x", padx=22, pady=(0, 18))
-        button(actions, "Complete / reopen", self.toggle, color=GREEN).pack(side="left")
+        button(actions, "Mark complete", lambda: self.toggle("complete"), **task_action_style("complete")).pack(side="left")
+        button(actions, "Reopen", lambda: self.toggle("reopen"), **task_action_style("reopen")).pack(side="left", padx=4)
         button(actions, "Open selected pet", self.open_cat).pack(side="left", padx=8)
         button(actions, "Close", self.close, color=PALE_BLUE,
                text_color=BLUE).pack(side="right")
@@ -2275,10 +2623,12 @@ class DayTasksWindow:
         tags = {"Overdue": "overdue", "Due today": "today", "Upcoming": "upcoming",
                 "No due date": "no_due", "Completed": "done"}
         for record in rows:
+            if not matches_status_filter(record, self.status_filter.get(), today):
+                continue
             status = task_attention_status(record, today)
             self.tree.insert("", "end", iid=str(record["record_id"]),
                              values=(record["cat_name"], record["task"],
-                                     record["category"], record["record_date"], status),
+                                     record["category"], display_due(record) or record["record_date"], status),
                              tags=(tags[status],))
         open_count = sum(r["status"] == "Open" for r in rows)
         self.summary.configure(
@@ -2304,16 +2654,15 @@ class DayTasksWindow:
         if record is not None:
             self.app.open_cat(record["cat_id"])
 
-    def toggle(self):
+    def toggle(self, action="toggle"):
         record = self.selected_record()
         if record is None:
             return
         try:
-            store.toggle_record_status(self.app.uid, record["record_id"])
-        except ERRORS as exc:
+            self.app.change_task_status(record["record_id"], action)
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Couldn't change task", str(exc), parent=self.top)
             return
-        self.app.refresh_views()
 
     def close(self):
         self.app.day_windows.pop(self.day.isoformat(), None)
@@ -2324,30 +2673,52 @@ class DayTasksWindow:
 
 
 class TaskDialog:
-    """Quick add/edit: choose a cat, preset task, and a due-date shortcut."""
-    def __init__(self, app, cat_id=None, record_id=None, parent=None, category=None):
+    """Add/edit a named care task, optionally restricted to a tab's categories."""
+    def __init__(self, app, cat_id=None, record_id=None, parent=None, category=None,
+                 category_options=None, group_title=None):
         self.app = app
         self.record_id = record_id
+        self.original = store.get_record(app.uid, record_id) if record_id is not None else None
         self.parent = parent if parent is not None else app.root
         self.top = tk.Toplevel(self.parent)
         # Use the same native appearance as the parent.
         app.track_dialog(self.top)
-        self.top.title("Edit care record" if record_id else
-                       ("Add Medication" if category == "Medication" else "Quick add a task"))
-        self.top.geometry("650x730")
-        self.top.minsize(590, 690)
+        heading = ("Edit care record" if record_id is not None else
+                   TASK_FORM_DETAILS[category][0] if category is not None else
+                   f"Add {group_title} Task" if group_title else "Quick add a task")
+        self.top.title(heading)
+        self.top.geometry("690x760")
+        self.top.minsize(590, 500)
         self.top.configure(bg=WHITE)
         self.top.transient(self.parent)
-        container = tk.Frame(self.top, bg=WHITE, padx=25, pady=16)
-        container.pack(fill="both", expand=True)
+        footer = tk.Frame(self.top, bg=WHITE, padx=25, pady=10)
+        footer.pack(side="bottom", fill="x")
+        scroll_area = tk.Frame(self.top, bg=WHITE)
+        scroll_area.pack(fill="both", expand=True)
+        canvas = tk.Canvas(scroll_area, bg=WHITE, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_area, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        container = tk.Frame(canvas, bg=WHITE, padx=25, pady=12)
+        body = canvas.create_window((0, 0), window=container, anchor="nw")
+        container.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(body, width=event.width))
+        def scroll_form(event):
+            if getattr(event, "num", None) in (4, 5):
+                steps = -1 if event.num == 4 else 1
+            else:
+                steps = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+            canvas.yview_scroll(steps, "units")
+        self.top.bind("<MouseWheel>", scroll_form)
+        self.top.bind("<Button-4>", scroll_form)
+        self.top.bind("<Button-5>", scroll_form)
         container.columnconfigure(1, weight=1)
-        label(container, "Edit care record" if record_id else
-              ("Add Medication" if category == "Medication" else "Quick add a task"),
-              size=17, bold=True).grid(row=0, column=0, columnspan=2,
-                                       sticky="w", pady=(0, 4))
-        label(container, "Choose a common task or type your own.",
-              fg=MUTED).grid(row=1, column=0, columnspan=2,
-                              sticky="w", pady=(0, 14))
+        label(container, heading, size=17, bold=True).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.name_hint = label(container, "", fg=MUTED)
+        self.name_hint.grid(row=1, column=0, columnspan=2,
+                            sticky="w", pady=(0, 14))
 
         cats = store.list_cats(app.uid)
         self.cat_ids = {f"{cat['name']} (#{cat['cat_id']})": cat["cat_id"] for cat in cats}
@@ -2368,16 +2739,17 @@ class TaskDialog:
 
         label(container, "Category *", bold=True).grid(row=3, column=0,
                                                         sticky="w", pady=8)
-        self.category = ttk.Combobox(container, values=db.CATEGORIES,
+        options = (category,) if category is not None else (category_options or db.CATEGORIES)
+        self.category = ttk.Combobox(container, values=options,
                                      state="readonly", width=30)
         self.category.grid(row=3, column=1, sticky="ew", pady=8)
-        self.category.set(category or "Feeding")
+        self.category.set(options[0])
         if category is not None:
             self.category.configure(state="disabled")
 
-        self.task_label = label(container, "Task *", bold=True)
+        self.task_label = label(container, "Task name *", bold=True)
         self.task_label.grid(row=4, column=0, sticky="w", pady=8)
-        self.task = ttk.Combobox(container, values=TASK_IDEAS[self.category.get()], width=30)
+        self.task = ttk.Entry(container, width=30)
         self.task.grid(row=4, column=1, sticky="ew", pady=8)
         self.category.bind("<<ComboboxSelected>>", self.category_changed)
 
@@ -2392,6 +2764,26 @@ class TaskDialog:
         self.repeat.grid(row=7, column=1, sticky="ew", pady=8)
         self.repeat.set("Never")
         self.picker = None
+        self.end_mode = ttk.Combobox(container, state="readonly", width=30,
+            values=("No end", "For days", "On date", "After occurrences"))
+        label(container, "Repeat ends", bold=True).grid(row=10, column=0, sticky="w", pady=5)
+        self.end_mode.grid(row=10, column=1, sticky="ew", pady=5)
+        self.end_mode.set("No end")
+        end_row = tk.Frame(container, bg=WHITE)
+        end_row.grid(row=11, column=1, sticky="ew", pady=3)
+        self.end_date = ttk.Entry(end_row, width=15)
+        self.end_date.pack(side="left", padx=(0, 5))
+        self.end_date.bind("<Button-1>", lambda event: self.show_picker(self.end_date, True)
+                           if self.end_mode.get() == "On date" and self.repeat.get() != "Never" else None)
+        self.week_button = button(end_row, "7 days", self.set_week_end, color=PALE_BLUE, text_color=BLUE)
+        self.week_button.pack(side="left", padx=3)
+        self.remaining = ttk.Entry(end_row, width=10)
+        self.remaining.pack(side="left", padx=3)
+        self.end_hint = label(container, "", fg=MUTED, size=9, wraplength=470, justify="left")
+        self.end_hint.grid(row=12, column=1, sticky="w", pady=(0, 4))
+        self.end_mode.bind("<<ComboboxSelected>>", self.repeat_changed)
+        self.repeat.bind("<<ComboboxSelected>>", self.repeat_changed)
+        self.repeat_changed()
         for box, clearable in ((self.record_date, False), (self.due_date, True)):
             box.bind("<Button-1>",
                      lambda event, b=box, c=clearable: self.show_picker(b, c), add="+")
@@ -2405,32 +2797,68 @@ class TaskDialog:
                        side="left", padx=(0, 5))
         label(container, "Dates: YYYY-MM-DD. Next due may be left blank.",
               fg=MUTED, size=9).grid(row=9, column=1, sticky="w", pady=(0, 8))
-        label(container, "Notes", bold=True).grid(row=10, column=0, sticky="nw", pady=8)
+        label(container, "Notes", bold=True).grid(row=13, column=0, sticky="nw", pady=8)
         self.notes = tk.Text(container, height=3, bg=WHITE, fg=TEXT,
                              relief="solid", bd=1, wrap="word",
                              font=("Arial", 10))
-        self.notes.grid(row=10, column=1, sticky="nsew", pady=8)
+        self.notes.grid(row=13, column=1, sticky="nsew", pady=8)
+        # Insert medication controls directly below the medication name.
+        for widget in container.grid_slaves():
+            row = int(widget.grid_info()["row"])
+            if row >= 5:
+                widget.grid_configure(row=row + 1)
+        self.advanced_widgets = [w for w in container.grid_slaves()
+                                 if int(w.grid_info()["row"]) in (8, 11, 12, 13)]
+        self.due_label = next(w for w in container.grid_slaves(row=7, column=0))
+        self.record_date_widgets = list(container.grid_slaves(row=6))
+        self.date_hint = next(w for w in container.grid_slaves(row=10, column=1))
         self.med_fields = tk.Frame(container, bg=WHITE)
-        self.med_fields.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 3))
-        self.med_fields.columnconfigure((0, 1, 2), weight=1, uniform="med")
+        self.med_fields.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.med_fields.columnconfigure(1, weight=1)
         self.med_entries = {}
-        for col, (key, caption) in enumerate((("dose", "Dose *"), ("frequency", "Frequency *"), ("duration", "Duration *"))):
-            label(self.med_fields, caption, bold=True).grid(row=0, column=col, sticky="w", padx=4)
-            box = ttk.Entry(self.med_fields, width=16)
-            box.grid(row=1, column=col, sticky="ew", padx=4, pady=(3, 0))
-            self.med_entries[key] = box
-        label(self.med_fields, "Duration is a note; set Repeat to Never for the last dose.",
-              fg=MUTED, size=9).grid(row=2, column=0, columnspan=3, sticky="w", padx=4, pady=(4, 0))
-        self.category_changed(clear_task=False)
-        controls = tk.Frame(container, bg=WHITE)
-        controls.grid(row=12, column=0, columnspan=2, sticky="e", pady=(15, 0))
+        self.med_entries["dose"] = field(self.med_fields, "Dose *", 0)
+        label(self.med_fields, "How often?", bold=True).grid(row=1, column=0, sticky="w", pady=6)
+        modes = MED_MODES if self.original and not self.original["due_time"] else MED_MODES[:-1]
+        self.med_mode = ttk.Combobox(self.med_fields, state="readonly", values=modes, width=27)
+        self.med_mode.grid(row=1, column=1, sticky="ew", pady=6)
+        self.med_mode.set("Once daily")
+        self.med_mode.bind("<<ComboboxSelected>>", self.med_schedule_changed)
+        self.schedule_details = tk.Frame(self.med_fields, bg=WHITE)
+        self.schedule_details.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.schedule_details.columnconfigure(1, weight=1)
+        self.med_time = field(self.schedule_details, "Dose time *", 0)
+        self.med_time_label = next(w for w in self.schedule_details.grid_slaves(row=0, column=0))
+        self.med_hours = field(self.schedule_details, "Hours between doses", 1)
+        self.med_times = field(self.schedule_details, "Daily times *", 2)
+        self.med_time_hint = label(self.schedule_details, "Use 8 AM or 08:00.", fg=MUTED, size=9, wraplength=440, justify="left")
+        self.med_time_hint.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, 5))
+        self.course_label = label(self.schedule_details, "Treatment length", bold=True)
+        self.course_label.grid(row=4, column=0, sticky="w", pady=6)
+        self.course_mode = ttk.Combobox(self.schedule_details, state="readonly", width=24,
+                                        values=("For days", "Ongoing"))
+        self.course_mode.grid(row=4, column=1, sticky="ew", pady=6)
+        self.course_mode.set("For days")
+        self.course_mode.bind("<<ComboboxSelected>>", self.med_schedule_changed)
+        self.course_days = field(self.schedule_details, "Number of days *", 5)
+        self.course_hint = label(self.schedule_details, "", fg=MUTED, size=9, wraplength=460, justify="left")
+        self.course_hint.grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.legacy_med = tk.Frame(self.med_fields, bg=WHITE)
+        self.legacy_med.grid(row=3, column=0, columnspan=2, sticky="ew")
+        self.legacy_med.columnconfigure(1, weight=1)
+        self.med_entries["frequency"] = field(self.legacy_med, "Frequency instructions *", 0)
+        self.med_entries["duration"] = field(self.legacy_med, "Duration instructions *", 1)
+        label(self.legacy_med, "Old schedule: use Repeat below, or choose a new timed schedule above.",
+              fg=MUTED, size=9, wraplength=460).grid(row=2, column=0, columnspan=2, sticky="w")
+        self.category_changed()
+        controls = tk.Frame(footer, bg=WHITE)
+        controls.pack(side="right")
         button(controls, "Cancel", self.top.destroy, color=PALE_BLUE,
                text_color=BLUE).pack(side="left", padx=8)
         button(controls, "Save changes" if record_id else "Save",
                self.save).pack(side="left")
 
         if record_id is not None:
-            record = store.get_record(app.uid, record_id)
+            record = self.original
             for title, cid in self.cat_ids.items():
                 if cid == record["cat_id"]:
                     self.cat_choice.configure(state="readonly")
@@ -2442,28 +2870,170 @@ class TaskDialog:
             self.category.set(record["category"])
             if record["category"] == "Medication":
                 self.category.configure(state="disabled")
-            self.category_changed(clear_task=False)
-            self.task.set(record["task"])
+            self.category_changed()
+            self.task.insert(0, record["task"])
             self.record_date.delete(0, "end")
             self.record_date.insert(0, record["record_date"])
             self.due_date.delete(0, "end")
             self.due_date.insert(0, record["next_due"] or "")
             self.notes.insert("1.0", record["notes"] or "")
             self.repeat.set(record["repeat_interval"])
+            if record["repeat_until"]:
+                self.end_mode.set("On date")
+                self.end_date.configure(state="normal")
+                self.end_date.insert(0, record["repeat_until"])
+            elif record["repeat_remaining"] is not None:
+                self.end_mode.set("After occurrences")
+                self.remaining.configure(state="normal")
+                self.remaining.insert(0, str(record["repeat_remaining"]))
+            self.repeat_changed()
             for key, box in self.med_entries.items():
                 box.insert(0, record[key] or "")
+            if record["category"] == "Medication":
+                if not record["due_time"]:
+                    self.med_mode.set("Existing / advanced schedule")
+                else:
+                    rule = record["repeat_interval"]
+                    if rule == "Never":
+                        self.med_mode.set("One dose")
+                    elif rule == "Every N hours":
+                        hours = record["interval_hours"]
+                        self.med_mode.set(f"Every {hours} hours" if hours in (6, 8, 12) else "Every N hours")
+                        self.med_hours.insert(0, str(hours))
+                    else:
+                        times = record["dose_times"]
+                        self.med_mode.set("At specific times" if "," in times else "Once daily")
+                        self.med_times.insert(0, times)
+                    self.med_time.insert(0, record["due_time"])
+                    if record["course_end"]:
+                        self.course_mode.configure(values=("Keep existing end", "For days", "Ongoing"))
+                        self.course_mode.set("Keep existing end")
+                    else:
+                        self.course_mode.set("Ongoing")
+                self.med_schedule_changed()
         self.task.focus_set()
 
-    def category_changed(self, event=None, clear_task=True):
-        self.task.configure(values=TASK_IDEAS.get(self.category.get(), ()))
-        self.task_label.configure(text="Medication name *" if self.category.get() == "Medication" else "Task *")
+    def repeat_changed(self, event=None):
+        repeating = self.repeat.get() != "Never"
+        self.end_mode.configure(state="readonly" if repeating else "disabled")
+        mode = self.end_mode.get()
+        self.end_date.configure(state="normal" if repeating and mode == "On date" else "disabled")
+        self.remaining.configure(state="normal" if repeating and mode in ("After occurrences", "For days") else "disabled")
+        for widget in (self.end_date, self.week_button, self.remaining):
+            widget.pack_forget()
+        if repeating and mode == "On date":
+            self.end_date.pack(side="left", padx=(0, 5))
+            self.week_button.pack(side="left", padx=3)
+        elif repeating and mode in ("After occurrences", "For days"):
+            self.remaining.pack(side="left", padx=3)
+        if not repeating:
+            hint = "One-time task. Choose a repeat interval to set an end."
+        elif mode == "On date":
+            hint = "End date is inclusive. 7 days sets the last day to six days after Next due."
+        elif mode == "For days":
+            hint = "Number of calendar days, including the next due date. Repeats stop after that period."
+        elif mode == "After occurrences":
+            hint = "Number of occurrences left, including this one (e.g. 7 for a daily week)."
+        else:
+            hint = "Repeats indefinitely. Choose On date or After occurrences to limit it."
+        self.end_hint.configure(text=hint)
+
+    def set_week_end(self):
+        try:
+            first = require_date(self.due_date.get(), "Next due")
+            last = (date.fromisoformat(first) + timedelta(days=6)).isoformat()
+        except (ValueError, OverflowError) as exc:
+            messagebox.showerror("Repeat end", str(exc), parent=self.top)
+            return
+        self.end_date.delete(0, "end")
+        self.end_date.insert(0, last)
+
+    def category_changed(self, event=None):
+        _, name_label, example = TASK_FORM_DETAILS[self.category.get()]
+        self.task_label.configure(text=name_label)
+        self.name_hint.configure(text=f"Type the name to show in reminders. {example}")
         if hasattr(self, "med_fields"):
             if self.category.get() == "Medication":
                 self.med_fields.grid()
             else:
                 self.med_fields.grid_remove()
-        if clear_task:
-            self.task.set("")
+            self.med_schedule_changed()
+
+    def med_schedule_changed(self, event=None):
+        medication = self.category.get() == "Medication"
+        mode = self.med_mode.get()
+        modern = medication and mode != "Existing / advanced schedule"
+        for widget in self.advanced_widgets:
+            widget.grid_remove() if modern else widget.grid()
+        for widget in self.record_date_widgets:
+            widget.grid_remove() if modern else widget.grid()
+        self.due_label.configure(text=("First dose date *" if self.record_id is None else "Next dose date *") if modern else "Next due")
+        self.date_hint.configure(text="Select the scheduled date. Times use this computer’s local clock." if modern else "Dates: YYYY-MM-DD. Next due may be left blank.")
+        if not medication:
+            return
+        if not modern:
+            self.schedule_details.grid_remove()
+            self.legacy_med.grid()
+            return
+        self.legacy_med.grid_remove()
+        self.schedule_details.grid()
+        for row, visible in ((1, mode == "Every N hours"), (2, mode == "At specific times"),
+                             (4, mode != "One dose"),
+                             (5, mode != "One dose" and self.course_mode.get() == "For days")):
+            # grid_slaves excludes hidden widgets; keep references by original row.
+            if not hasattr(self, "schedule_rows"):
+                self.schedule_rows = {i: list(self.schedule_details.grid_slaves(row=i)) for i in (1, 2, 4, 5)}
+            for widget in self.schedule_rows[row]:
+                widget.grid() if visible else widget.grid_remove()
+        self.med_time_label.configure(text="First / next time (optional)" if mode == "At specific times" else "Dose time *")
+        self.med_time_hint.configure(text=("Enter times separated by commas, e.g. 8 AM, 2 PM, 8 PM. Leave next time blank to start at the first listed time."
+                                           if mode == "At specific times" else "Enter the first or next scheduled dose time, e.g. 8 AM or 20:00."))
+        if mode == "One dose":
+            hint = "One dose only; no recurring treatment."
+        elif self.course_mode.get() == "Keep existing end":
+            hint = f"Treatment end stays {self.original['course_end']} (exclusive)."
+        elif self.course_mode.get() == "For days":
+            hint = "Enter prescribed days, e.g. 7. Doses stop before the same time that many days after the first/next dose."
+        else:
+            hint = "Continues until you edit or end the schedule."
+        self.course_hint.configure(text=hint)
+
+    def timed_medication(self, due):
+        mode = self.med_mode.get()
+        if not due:
+            raise AccountError("Choose the first or next dose date.")
+        dose = self.med_entries["dose"].get()
+        details = {"dose": dose}
+        if mode == "At specific times":
+            times = parse_dose_times(self.med_times.get())
+            clock = parse_clock(self.med_time.get()) if self.med_time.get().strip() else times[0]
+            rule = "Daily at set times"
+            details["dose_times"] = ",".join(times)
+            frequency = ", ".join(times) + " daily"
+        else:
+            clock = parse_clock(self.med_time.get())
+            if mode == "One dose":
+                rule, frequency = "Never", "One dose"
+            elif mode == "Once daily":
+                rule, frequency = "Daily at set times", f"Daily at {clock}"
+                details["dose_times"] = clock
+            else:
+                hours = positive_number(self.med_hours.get(), "Hours between doses", 168) if mode == "Every N hours" else int(mode.split()[1])
+                rule, frequency = "Every N hours", f"Every {hours} hours"
+                details["interval_hours"] = hours
+        details.update(due_time=clock, frequency=frequency)
+        course = self.course_mode.get()
+        if rule == "Never":
+            details["duration"] = "One dose"
+        elif course == "For days":
+            days = positive_number(self.course_days.get(), "Number of days", 3650)
+            end = datetime.fromisoformat(f"{due} {clock}") + timedelta(days=days)
+            details.update(course_end=end.strftime("%Y-%m-%d %H:%M"), duration=f"{days} day" + ("s" if days != 1 else ""))
+        elif course == "Keep existing end":
+            details.update(course_end=self.original["course_end"], duration=self.original["duration"])
+        else:
+            details["duration"] = "Ongoing"
+        return rule, details
 
     def set_due(self, days):
         value = (date.today() + timedelta(days=days)).isoformat()
@@ -2485,12 +3055,28 @@ class TaskDialog:
                       require_date(self.record_date.get(), "Record date"),
                       require_date(self.due_date.get(), "Next due", optional=True),
                       text_value(self.notes), self.repeat.get())
-            medication = {key: box.get() for key, box in self.med_entries.items()}
+            if self.category.get() == "Medication" and self.med_mode.get() != "Existing / advanced schedule":
+                rule, medication = self.timed_medication(fields[4])
+                fields = (*fields[:-1], rule)
+            else:
+                medication = {key: box.get() for key, box in self.med_entries.items()}
+                mode = self.end_mode.get() if self.repeat.get() != "Never" else "No end"
+                if mode == "On date":
+                    medication["repeat_until"] = require_date(self.end_date.get(), "Repeat end date")
+                elif mode == "For days":
+                    days = positive_number(self.remaining.get(), "Number of days", 3650)
+                    if not fields[4]:
+                        raise AccountError("Choose the next due date first.")
+                    medication["repeat_until"] = (date.fromisoformat(fields[4]) + timedelta(days=days-1)).isoformat()
+                elif mode == "After occurrences":
+                    if not self.remaining.get().strip():
+                        raise AccountError("Enter the number of occurrences left.")
+                    medication["repeat_remaining"] = self.remaining.get().strip()
             if self.record_id is None:
                 store.add_record(self.app.uid, *fields, **medication)
             else:
                 store.update_record(self.app.uid, self.record_id, *fields, **medication)
-        except (ValueError, *ERRORS) as exc:
+        except (ValueError, OverflowError, *ERRORS) as exc:
             messagebox.showerror("Could not save task", str(exc), parent=self.top)
             return
         self.top.destroy()
