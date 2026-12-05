@@ -18,7 +18,7 @@ import sys
 import tkinter as tk
 import calendar
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
@@ -720,6 +720,19 @@ def vaccination_due_key(record):
     return (record["next_due"] or "9999-99-99", record["record_id"])
 
 
+def vaccination_rows(records, choice="Upcoming", latest_first=False, today=None):
+    """Filter scheduled vaccination tasks and order by due date, undated last."""
+    today = today or date.today().isoformat()
+    rows = [r for r in records if r["category"] == "Vaccination"
+            and matches_status_filter(r, choice, today)]
+    def key(record):
+        due = record["next_due"]
+        ordinal = date.fromisoformat(due).toordinal() if due else 0
+        return (record["status"] == "Completed", not due,
+                -ordinal if latest_first else ordinal, record["record_id"])
+    return sorted(rows, key=key)
+
+
 def _check_export_destination(destination):
     destination = Path(destination).expanduser().resolve()
     if destination == Path(db.DB_PATH).expanduser().resolve():
@@ -857,6 +870,20 @@ def display_due(record):
     due = record["next_due"] or ""
     clock = record["due_time"] if "due_time" in record.keys() else None
     return f"{due} {clock}" if clock else due
+
+
+def display_completed(record):
+    """SQLite CURRENT_TIMESTAMP is UTC; show local time without changing storage."""
+    stamp = record["completed_at"]
+    if not stamp:
+        return ""
+    try:
+        completed = datetime.fromisoformat(stamp)
+        if completed.tzinfo is None:
+            completed = completed.replace(tzinfo=timezone.utc)
+        return completed.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return stamp
 
 
 def repeat_description(record):
@@ -1008,21 +1035,77 @@ def section(parent, heading, subtitle=None):
         label(parent, subtitle, fg=MUTED, bg=BG).pack(anchor="w", pady=(0, 12))
 
 
+def fit_column_widths(available, preferred, minimum):
+    """Allocate all available pixels without requiring a horizontal scrollbar."""
+    available = max(len(preferred), available)
+    base = list(minimum)
+    if sum(base) > available:
+        # Even unusually narrow windows retain every column.
+        weights = base
+        base = [1] * len(preferred)
+    else:
+        weights = [max(1, p - m) for p, m in zip(preferred, base)]
+    extra = available - sum(base)
+    total = sum(weights)
+    result = [b + extra * w // total for b, w in zip(base, weights)]
+    for index in range(available - sum(result)):
+        result[index] += 1
+    return result
+
+
 def make_tree(parent, cols, widths):
     outer = tk.Frame(parent, bg=WHITE, highlightbackground=BORDER, highlightthickness=1)
     outer.rowconfigure(0, weight=1)
     outer.columnconfigure(0, weight=1)
     tree = ttk.Treeview(outer, columns=tuple(key for key, _ in cols),
                         show="headings", selectmode="browse")
+    heading_font = tkfont.Font(root=parent, font=("Arial", 10, "bold"))
+    body_font = tkfont.Font(root=parent, font=("Arial", 10))
+    minimum = []
     for (key, title), width in zip(cols, widths):
         tree.heading(key, text=title, anchor="w")
-        tree.column(key, width=width, anchor="w", minwidth=70, stretch=True)
+        tree.column(key, width=width, anchor="w", minwidth=1, stretch=False)
+        min_width = heading_font.measure(title) + 16
+        if key in ("due", "completed", "next_due", "recorded"):
+            min_width = max(min_width, body_font.measure("2026-12-04 17:30") + 10)
+        elif key == "record_date":
+            min_width = max(min_width, body_font.measure("2026-12-04") + 10)
+        elif key == "status":
+            min_width = max(min_width, body_font.measure("No due date") + 10)
+        minimum.append(min_width)
     vertical = ttk.Scrollbar(outer, orient="vertical", command=tree.yview)
-    horizontal = ttk.Scrollbar(outer, orient="horizontal", command=tree.xview)
-    tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    tree.configure(yscrollcommand=vertical.set)
     tree.grid(row=0, column=0, sticky="nsew")
     vertical.grid(row=0, column=1, sticky="ns")
-    horizontal.grid(row=1, column=0, sticky="ew")
+
+    def resize(event):
+        for (key, _), width in zip(cols, fit_column_widths(event.width - 4, widths, minimum)):
+            tree.column(key, width=width)
+        tree.xview_moveto(0)
+    tree.bind("<Configure>", resize, add="+")
+    # Prevent dragging a separator from expanding the table off screen.
+    tree.bind("<Button-1>", lambda event: "break" if tree.identify_region(event.x, event.y) == "separator" else None, add="+")
+
+    # Treeview cells do not wrap. Provide the complete selected row in a
+    # word-wrapped, read-only area, so even long task names can be read.
+    details = tk.Text(outer, height=3, width=1, wrap="word", relief="flat",
+                      bg=BG, fg=TEXT, font=("Arial", 10), padx=8, pady=4,
+                      highlightthickness=0, cursor="arrow")
+    detail_scroll = ttk.Scrollbar(outer, orient="vertical", command=details.yview)
+    details.configure(yscrollcommand=detail_scroll.set)
+    details.grid(row=1, column=0, sticky="ew")
+    detail_scroll.grid(row=1, column=1, sticky="ns")
+
+    def show_details(event=None):
+        selected = tree.selection()
+        values = tree.item(selected[0], "values") if selected and tree.exists(selected[0]) else ()
+        text = "   •   ".join(f"{title}: {value}" for (_, title), value in zip(cols, values) if value)
+        details.configure(state="normal")
+        details.delete("1.0", "end")
+        details.insert("1.0", text or "Select a row to see its full details here.")
+        details.configure(state="disabled")
+    show_details()
+    tree.bind("<<TreeviewSelect>>", show_details, add="+")
     tree.tag_configure("done", foreground=GREEN)
     tree.tag_configure("overdue", foreground=RED)
     tree.tag_configure("today", foreground="#a35b0d")
@@ -1158,7 +1241,7 @@ class PetCareApp:
             minute = datetime.now().strftime("%Y-%m-%d %H:%M")
             if self.user is not None and minute != self._clock_minute:
                 self._clock_minute = minute
-                trees = [self.all_tree, self.med_tree, self.due_tree]
+                trees = [self.all_tree, self.med_tree, self.vaccine_tree, self.due_tree]
                 trees += [t for w in self.cat_windows.values() if w.top.winfo_exists() for t in w.trees.values()]
                 trees += [w.tree for w in self.day_windows.values() if w.top.winfo_exists()]
                 if self.daily_window and self.daily_window.top.winfo_exists():
@@ -1353,6 +1436,7 @@ class PetCareApp:
         view_menu.add_command(label="Dashboard", command=self.show_dashboard_tab)
         view_menu.add_command(label="Cat profiles", command=self.show_profiles_tab)
         view_menu.add_command(label="All tasks", command=self.show_all_tasks)
+        view_menu.add_command(label="Upcoming vaccinations", command=self.show_vaccinations)
         view_menu.add_command(label="Completed tasks", command=lambda: self.show_all_tasks("Completed"))
         view_menu.add_separator()
         view_menu.add_command(label="Open calendar...", command=self.open_calendar)
@@ -1382,6 +1466,11 @@ class PetCareApp:
         self.notebook.select(self.all_tasks_tab)
         self.refresh_views()
 
+    def show_vaccinations(self):
+        self.vaccine_status_filter.set("Upcoming")
+        self.notebook.select(self.vaccinations_tab)
+        self.refresh_views()
+
     def show_home(self):
         """Dashboard and searchable cat profiles occupy separate main-window tabs.
 
@@ -1406,7 +1495,7 @@ class PetCareApp:
 
         # Plain Tk tabs avoid the large black background rendered by Aqua's
         # native ttk.Notebook on some macOS / Tk versions.
-        self.notebook = LightTabs(base, surface=BG, tab_padding=18)
+        self.notebook = LightTabs(base, surface=BG, tab_padding=10)
         self.notebook.pack(fill="both", expand=True, padx=24, pady=(8, 18))
         self.dashboard_tab = tk.Frame(self.notebook.content, bg=BG)
         self.profiles_tab = tk.Frame(self.notebook.content, bg=BG)
@@ -1435,8 +1524,8 @@ class PetCareApp:
         frame, self.med_tree = make_tree(medications,
             (("pet", "Cat"), ("name", "Medication"), ("dose", "Dose"),
              ("frequency", "Frequency"), ("duration", "Duration"), ("due", "Next dose"),
-             ("status", "Status"), ("repeat", "Repeat / end"), ("completed", "Completed (UTC)")),
-            (100, 150, 100, 140, 110, 155, 100, 250, 145))
+             ("status", "Status"), ("repeat", "Repeat / end"), ("completed", "Completed (local)")),
+            (85, 155, 90, 110, 85, 140, 95, 145, 145))
         frame.pack(fill="both", expand=True)
         actions = tk.Frame(medications, bg=BG)
         actions.pack(fill="x", pady=10)
@@ -1446,6 +1535,10 @@ class PetCareApp:
         label(medications, "", textvariable=self.task_feedback, bg=BG, fg=GREEN,
               wraplength=740, justify="left").pack(anchor="w", pady=(0, 5))
         self.med_tree.bind("<Double-1>", lambda event: self.manage_medication("edit"))
+
+        self.vaccinations_tab = tk.Frame(self.notebook.content, bg=BG)
+        self.notebook.add(self.vaccinations_tab, text="Vaccinations")
+        self.build_vaccinations_tab()
 
         # Dashboard: summary counters plus overdue/today tasks only.
         dash_top = tk.Frame(self.dashboard_tab, bg=BG)
@@ -1568,7 +1661,7 @@ class PetCareApp:
         frame, self.all_tree = make_tree(page,
             (("cat", "Cat"), ("task", "Task"), ("category", "Category"),
              ("due", "Due date"), ("repeat", "Repeat / end"), ("status", "Status"),
-             ("completed", "Completed (UTC)")), (110, 210, 115, 155, 230, 100, 145))
+             ("completed", "Completed (local)")), (90, 205, 110, 145, 150, 100, 145))
         frame.pack(fill="both", expand=True)
         actions = tk.Frame(page, bg=BG)
         actions.pack(fill="x", pady=10)
@@ -1580,6 +1673,72 @@ class PetCareApp:
         self.all_tree.bind("<Double-1>", lambda event: self.manage_all_task("edit"))
         label(page, "Completing a task moves it to history. Repeating tasks schedule the next due date.",
               bg=BG, fg=MUTED, size=9).pack(anchor="w", pady=(0, 5))
+
+    def build_vaccinations_tab(self):
+        page = self.vaccinations_tab
+        header = tk.Frame(page, bg=BG)
+        header.pack(fill="x", pady=(12, 8))
+        label(header, "Vaccination schedule", size=20, bold=True, bg=BG).pack(side="left")
+        button(header, "+ Add Vaccination", lambda: self.quick_task(category="Vaccination"),
+               color=GREEN).pack(side="right")
+        filters = tk.Frame(page, bg=BG)
+        filters.pack(fill="x", pady=(0, 8))
+        label(filters, "Show:", bg=BG).pack(side="left")
+        self.vaccine_status_filter = ttk.Combobox(filters, state="readonly", width=15,
+            values=("Upcoming", "Open", "Due today", "Overdue", "Completed", "All", "No due date"))
+        self.vaccine_status_filter.set("Upcoming")
+        self.vaccine_status_filter.pack(side="left", padx=(6, 14))
+        label(filters, "Sort by due date:", bg=BG).pack(side="left")
+        self.vaccine_sort = ttk.Combobox(filters, state="readonly", width=15,
+            values=("Earliest first", "Latest first"))
+        self.vaccine_sort.set("Earliest first")
+        self.vaccine_sort.pack(side="left", padx=6)
+        for control in (self.vaccine_status_filter, self.vaccine_sort):
+            control.bind("<<ComboboxSelected>>", lambda event: self.refresh_views())
+        self.vaccine_summary = label(page, "", bg=BG, fg=MUTED)
+        self.vaccine_summary.pack(anchor="w", pady=(0, 6))
+        frame, self.vaccine_tree = make_tree(page,
+            (("cat", "Cat"), ("task", "Vaccination"), ("due", "Due date"),
+             ("repeat", "Repeat / end"), ("status", "Status"), ("completed", "Completed (local)")),
+            (120, 230, 145, 170, 105, 145))
+        frame.pack(fill="both", expand=True)
+        self.vaccine_tree.heading("due", command=self.toggle_vaccine_sort)
+        actions = tk.Frame(page, bg=BG)
+        actions.pack(fill="x", pady=10)
+        for caption, action in (("Edit selected", "edit"), ("Mark complete", "complete"),
+                                ("Reopen", "reopen"), ("Open cat", "cat"), ("Delete", "delete")):
+            button(actions, caption, lambda a=action: self.manage_all_task(a, self.vaccine_tree),
+                   **task_action_style(action)).pack(side="left", padx=(0, 8))
+        self.vaccine_tree.bind("<Double-1>", lambda event: self.manage_all_task("edit", self.vaccine_tree))
+        label(page, "", textvariable=self.task_feedback, bg=BG, fg=GREEN,
+              wraplength=740, justify="left").pack(anchor="w", pady=(0, 5))
+        label(page, "Upcoming shows scheduled future vaccinations for all your cats. Choose Open to include today and overdue.",
+              bg=BG, fg=MUTED, size=9, wraplength=700, justify="left").pack(anchor="w", pady=(0, 5))
+
+    def toggle_vaccine_sort(self):
+        self.vaccine_sort.set("Latest first" if self.vaccine_sort.get() == "Earliest first" else "Earliest first")
+        self.refresh_views()
+
+    def refresh_vaccinations(self, records):
+        choice = self.vaccine_status_filter.get()
+        latest = self.vaccine_sort.get() == "Latest first"
+        rows = vaccination_rows(records, choice, latest)
+        upcoming = len(vaccination_rows(records))
+        self.vaccine_summary.configure(text=f"{upcoming} upcoming • {len(rows)} shown • All cats")
+        tree = self.vaccine_tree
+        old = tree.selection()
+        tree.delete(*tree.get_children())
+        tree.heading("due", text="Due date ↓" if latest else "Due date ↑")
+        tags = {"Overdue": "overdue", "Due today": "today", "Upcoming": "upcoming",
+                "No due date": "no_due", "Completed": "done"}
+        for record in rows:
+            status = task_attention_status(record)
+            tree.insert("", "end", iid=str(record["record_id"]),
+                values=(record["cat_name"], record["task"], display_due(record),
+                        repeat_description(record), status, display_completed(record)),
+                tags=(tags[status],))
+        if old and tree.exists(old[0]):
+            tree.selection_set(old[0])
 
     def add_all_task(self):
         category = self.all_category_filter.get()
@@ -1600,7 +1759,7 @@ class PetCareApp:
             self.all_tree.insert("", "end", iid=str(record["record_id"]),
                 values=(record["cat_name"], record["task"], record["category"],
                         display_due(record), repeat_description(record), status,
-                        record["completed_at"] or ""), tags=(tags[status],))
+                        display_completed(record)), tags=(tags[status],))
 
     def change_task_status(self, record_id, action="toggle"):
         """One path for all completion buttons, with visible feedback in every task view."""
@@ -1623,8 +1782,9 @@ class PetCareApp:
         self.refresh_views()
         self.task_feedback.set(feedback)
 
-    def manage_all_task(self, action):
-        selection = self.all_tree.selection()
+    def manage_all_task(self, action, tree=None):
+        tree = self.all_tree if tree is None else tree
+        selection = tree.selection()
         if not selection:
             messagebox.showinfo("Select a task", "Select a task first.", parent=self.root)
             return
@@ -1682,6 +1842,7 @@ class PetCareApp:
             messagebox.showerror("Couldn't load your pets", str(exc), parent=self.root)
             return
         self.refresh_all_tasks(records)
+        self.refresh_vaccinations(records)
         self.med_tree.delete(*self.med_tree.get_children())
         for record in sorted(medications, key=task_priority_key):
             if not matches_status_filter(record, self.med_status_filter.get()):
@@ -1690,7 +1851,7 @@ class PetCareApp:
                 record["cat_name"], record["task"], record["dose"] or "Not set",
                 record["frequency"] or "Not set", record["duration"] or "Not set",
                 display_due(record), task_attention_status(record), repeat_description(record),
-                record["completed_at"] or ""), tags=("done",) if record["status"] == "Completed" else ())
+                display_completed(record)), tags=("done",) if record["status"] == "Completed" else ())
         for key, value in stats.items():
             self.stats_widgets[key].configure(text=str(value))
         for child in self.cards_frame.winfo_children():
@@ -2148,6 +2309,7 @@ class CatWindow:
         self.group_keys = {}
         self.page_groups = {}
         self.status_filters = {}
+        self.vaccine_latest_first = False
         for title, categories in self.TAB_GROUPS:
             page = tk.Frame(self.notebook.content, bg=WHITE)
             self.notebook.add(page, text=title)
@@ -2167,7 +2329,7 @@ class CatWindow:
             status_filter.bind("<<ComboboxSelected>>",
                                lambda event: self.refresh())
             self.status_filters[title] = status_filter
-            label(page, ("Sorted by due date (earliest first; undated last)" if title == "Vaccinations" else
+            label(page, ("Click Next due to reverse the date order; undated tasks stay last." if title == "Vaccinations" else
                          "Sorted: Overdue → Due today → Upcoming → No due date → Completed"),
                   fg=MUTED, size=9).pack(anchor="w", padx=14, pady=(0, 7))
             outer, tree = make_tree(
@@ -2177,6 +2339,8 @@ class CatWindow:
                  ("repeat", "Repeat / end"), ("status", "Status")),
                 (220, 120, 100, 100, 230, 100),
             )
+            if title == "Vaccinations":
+                tree.heading("next_due", text="Next due ↑", command=self.toggle_vaccine_sort)
             outer.pack(fill="both", expand=True, padx=12, pady=(0, 8))
             row = tk.Frame(page, bg=WHITE)
             row.pack(fill="x", padx=12, pady=(0, 12))
@@ -2244,8 +2408,11 @@ class CatWindow:
             chosen_filter = self.status_filters[title].get()
             selected = [r for r in selected
                         if matches_status_filter(r, chosen_filter, today)]
-            selected.sort(key=(lambda r: (r["status"] == "Completed", *vaccination_due_key(r)))
-                          if title == "Vaccinations" else lambda r: task_priority_key(r, today))
+            if title == "Vaccinations":
+                selected = vaccination_rows(selected, chosen_filter, self.vaccine_latest_first, today)
+                tree.heading("next_due", text="Next due ↓" if self.vaccine_latest_first else "Next due ↑")
+            else:
+                selected.sort(key=lambda r: task_priority_key(r, today))
             for record in selected:
                 display_status = task_attention_status(record, today)
                 tag = {"Overdue": "overdue", "Due today": "today",
@@ -2256,6 +2423,10 @@ class CatWindow:
                                     record["record_date"], display_due(record),
                                     repeat_description(record), display_status),
                             tags=(tag,))
+
+    def toggle_vaccine_sort(self):
+        self.vaccine_latest_first = not self.vaccine_latest_first
+        self.refresh()
 
     def _selected_record(self, tree):
         selected = tree.selection()
