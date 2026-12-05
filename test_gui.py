@@ -421,6 +421,72 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(form_window.title(), "Add Vaccination")
         form_window.destroy()
 
+    def test_upcoming_vaccinations_and_responsive_task_tables(self):
+        self.sign_in()
+        uid = self.ui.uid
+        first_pet = app.add_cat(uid, "Fluffy")
+        second_pet = app.add_cat(uid, "Milo")
+        today = date.today()
+        def vaccine(pet, name, offset, repeat="Never"):
+            due = (today + timedelta(days=offset)).isoformat() if offset is not None else None
+            return str(app.add_record(uid, pet, "Vaccination", name,
+                                      today.isoformat(), due, repeat_interval=repeat))
+        later = vaccine(first_pet, "Rabies", 30)
+        long_name = "Feline vaccination booster appointment with veterinarian"
+        soon = vaccine(second_pet, long_name, 2, "Yearly")
+        due_today = vaccine(first_pet, "Today", 0)
+        undated = vaccine(first_pet, "Undated", None)
+        other_uid = app.register("other", "password123")["user_id"]
+        other_pet = app.add_cat(other_uid, "Other cat")
+        app.add_record(other_uid, other_pet, "Vaccination", "Private", today.isoformat(),
+                       (today + timedelta(days=1)).isoformat())
+        app.add_record(uid, first_pet, "Medication", "Future dose", today.isoformat(),
+                       (today + timedelta(days=1)).isoformat(), dose="1 tablet",
+                       frequency="Daily", duration="7 days")
+        self.ui.show_vaccinations()
+        self.ui.root.update()
+        tree = self.ui.vaccine_tree
+        self.assertEqual(tree.get_children(), (soon, later))
+        self.ui.toggle_vaccine_sort()
+        self.assertEqual(tree.get_children(), (later, soon))
+        self.ui.vaccine_status_filter.set("Open")
+        self.ui.refresh_views()
+        self.assertEqual(tree.get_children(), (later, soon, due_today, undated))
+        self.ui.vaccine_status_filter.set("Upcoming")
+        self.ui.refresh_views()
+        tree.selection_set(soon)
+        self.ui.root.update()
+        detail = next(w for w in tree.master.winfo_children() if isinstance(w, tk.Text))
+        self.assertIn(long_name, detail.get("1.0", "end"))
+        self.ui.manage_all_task("complete", tree)
+        self.assertNotIn(soon, tree.get_children())
+        successor = next(r for r in app.list_records(uid)
+                         if r["task"] == long_name and r["status"] == "Open")
+        self.assertIn(str(successor["record_id"]), tree.get_children())
+        self.ui.vaccine_status_filter.set("Completed")
+        self.ui.refresh_views()
+        self.assertEqual(tree.get_children(), (soon,))
+        saved = app.get_record(uid, int(soon))
+        self.assertEqual(tree.set(soon, "completed"), app.display_completed(saved))
+        for size in ("1100x760", "820x580"):
+            self.ui.root.geometry(size)
+            for page, table in ((self.ui.all_tasks_tab, self.ui.all_tree),
+                                (self.ui.medications_tab, self.ui.med_tree),
+                                (self.ui.vaccinations_tab, tree)):
+                self.ui.notebook.select(page)
+                self.ui.root.update()
+                self.assertEqual(table.xview(), (0.0, 1.0))
+                self.assertFalse(any(isinstance(w, ttk.Scrollbar) and str(w.cget("orient")) == "horizontal"
+                                     for w in table.master.winfo_children()))
+        self.ui.open_cat(first_pet)
+        pet_window = self.ui.cat_windows[first_pet]
+        pet_window.status_filters["Vaccinations"].set("Open")
+        pet_window.refresh()
+        pet_tree = pet_window.trees["Vaccinations"]
+        self.assertEqual(pet_tree.get_children(), (due_today, later, undated))
+        pet_window.toggle_vaccine_sort()
+        self.assertEqual(pet_tree.get_children(), (later, due_today, undated))
+
     def test_display_saved_medications_within_three_seconds(self):
         self.sign_in()
         uid = self.ui.uid
