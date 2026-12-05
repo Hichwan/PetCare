@@ -5,7 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +15,36 @@ import PetManagementApp as app
 
 
 MEDICATION = {"dose": "1 tablet", "frequency": "Daily", "duration": "7 days"}
+
+
+class PresentationTests(unittest.TestCase):
+    def test_vaccination_filters_and_sort_direction(self):
+        def row(rid, due, status="Open", category="Vaccination"):
+            return dict(record_id=rid, next_due=due, status=status, category=category)
+        rows = [row(1, "2027-01-01"), row(2, "2026-12-06"), row(3, "2026-12-04"),
+                row(4, "2026-12-01"), row(5, None), row(6, "2027-02-01", "Completed"),
+                row(7, "2026-12-05", category="Medication")]
+        def ids(choice="Upcoming", reverse=False):
+            return [r["record_id"] for r in app.vaccination_rows(rows, choice, reverse, "2026-12-04")]
+        self.assertEqual(ids(), [2, 1])
+        self.assertEqual(ids(reverse=True), [1, 2])
+        self.assertEqual(ids("Open"), [4, 3, 2, 1, 5])
+        self.assertEqual(ids("Open", True), [1, 2, 3, 4, 5])
+        self.assertEqual(ids("Completed"), [6])
+        self.assertEqual(ids("All"), [4, 3, 2, 1, 5, 6])
+
+    def test_completion_time_is_local_and_blank_stays_blank(self):
+        utc_stamp = "2026-12-05 01:30:00"
+        expected = datetime(2026, 12, 5, 1, 30, tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+        self.assertEqual(app.display_completed({"completed_at": utc_stamp}), expected)
+        self.assertEqual(app.display_completed({"completed_at": None}), "")
+        self.assertEqual(app.display_completed({"completed_at": "invalid"}), "invalid")
+
+    def test_column_widths_fit_and_remain_positive(self):
+        for available in (1200, 755, 500, 50):
+            widths = app.fit_column_widths(available, [100, 200, 150], [70, 100, 100])
+            self.assertEqual(sum(widths), available)
+            self.assertTrue(all(width > 0 for width in widths))
 
 
 class PetCareTests(unittest.TestCase):
