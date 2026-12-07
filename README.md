@@ -101,13 +101,8 @@ Our automated tests cover several important parts of the application, including:
 - Calculating the next date for recurring tasks.
 - Editing and exporting records.
 - Making sure database changes work correctly.
-- Checking email notification settings.
-- Preventing duplicate email reminders.
-- Handling unsuccessful email attempts.
 
 The tests use temporary databases, so they don't affect the actual information saved in our application.
-
-Email sending is also simulated during automated testing, which means the tests don't send real emails.
 
 ### Manual Testing
 
@@ -121,7 +116,6 @@ For example, we can:
 4. Mark the task as completed.
 5. Check that the next task is automatically created.
 6. Open the calendar and check the upcoming tasks.
-7. Configure email notifications and send a test email.
 
 This helps us check that the application works correctly from a user's perspective and not just through the automated tests.
 
